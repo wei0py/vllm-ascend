@@ -39,6 +39,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
+| `mixed_kv_cache_config` | dict | `{}` | Opt in to request-level BF16 and INT8 KV in the same eager forward. See [Mixed KV](#mixed-kv-cache). |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
@@ -81,6 +82,34 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+### Mixed KV Cache
+
+Enable on Ascend 910B or 910C with a BF16 decoder model that uses standard
+full attention. The experimental path requires one device, eager execution,
+synchronous scheduling and no prefix caching, speculative decoding, or KV
+transfer or offload. Recurrent GDN state uses the original cache layout.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `false` | Enable per-request attention KV formats. |
+| `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
+| `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
+| `trace` | `false` | Log the request formats and executed attention layers for each forward. |
+
+```bash
+vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \
+  --enforce-eager --no-async-scheduling --no-enable-prefix-caching \
+  --additional-config '{"mixed_kv_cache_config":{"enabled":true}}'
+```
+
+Send `{"vllm_xargs":{"kv_cache_precision":"int8"}}` in a Chat Completions request.
+The choices are `bf16` (default), `int8`, and `auto`. For the offline engine,
+set the same key in `SamplingParams(extra_args=...)`. An `auto` request
+starts with BF16 and can switch to INT8 once at a scheduler boundary.
+INT8 pages use symmetric per-token/head scales. Mixed steps dequantize
+the referenced KV into temporary tensors for FIA. This version keeps the
+same physical page reservation across formats.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

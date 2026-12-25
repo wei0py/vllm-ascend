@@ -467,6 +467,14 @@ class NPUPlatform(Platform):
         return total_memory
 
     @classmethod
+    def validate_request(cls, processed_inputs, params) -> None:
+        extra_args = getattr(params, "extra_args", None)
+        if extra_args and "kv_cache_precision" in extra_args:
+            from vllm_ascend.core.mixed_kv_scheduler import request_precision
+
+            request_precision(params)
+
+    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = cls._select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from
@@ -936,6 +944,11 @@ class NPUPlatform(Platform):
 
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
+
+        if ascend_config.mixed_kv_cache_config.enabled:
+            from vllm_ascend.core.mixed_kv_scheduler import configure_mixed_kv
+
+            configure_mixed_kv(vllm_config, ascend_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
         _validate_initial_dcp_kv_interleave(vllm_config)

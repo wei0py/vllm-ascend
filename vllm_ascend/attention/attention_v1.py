@@ -47,6 +47,7 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.mixed_kv import active_mixed_kv_step, forward_mixed_kv
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -632,6 +633,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.mixed_kv_enabled = bool(
+            (self.vllm_config.additional_config or {}).get("mixed_kv_cache_config", {}).get("enabled", False)
+        )
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -1480,6 +1484,16 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+        if self.mixed_kv_enabled and (step := active_mixed_kv_step.get()) is not None and step.uses_int8:
+            if (
+                self.attn_type != AttentionType.DECODER
+                or self.kv_sharing_target_layer_name is not None
+                or self.sliding_window is not None
+                or self.alibi_slopes is not None
+                or self.sinks is not None
+            ):
+                raise ValueError("Mixed KV requires full causal attention with a dedicated cache.")
+            return forward_mixed_kv(self, step, query, key, value, kv_cache, attn_metadata, output)
 
         # Initialize key_cache and value_cache from kv_cache if not already set.
         # This is needed for DecodeOnly mode where key/value are None but we still

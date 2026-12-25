@@ -664,6 +664,14 @@ class ExpertOffloadConfig:
 
 
 @config
+class MixedKVCacheConfig:
+    enabled: bool = False
+    downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
+    min_downshift_tokens: int = Field(default=1024, ge=1)
+    trace: bool = False
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -896,6 +904,7 @@ class AscendConfig:
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
+    mixed_kv_cache_config: MixedKVCacheConfig = dataclasses.field(default_factory=MixedKVCacheConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
