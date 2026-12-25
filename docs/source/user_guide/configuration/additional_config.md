@@ -93,6 +93,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | Key | Default | Effect |
 | --- | --- | --- |
 | `enabled` | `false` | Enable per-request attention KV formats. |
+| `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention cache group. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the request formats and executed attention layers for each forward. |
@@ -108,8 +109,18 @@ The choices are `bf16` (default), `int8`, and `auto`. For the offline engine,
 set the same key in `SamplingParams(extra_args=...)`. An `auto` request
 starts with BF16 and can switch to INT8 once at a scheduler boundary.
 INT8 pages use symmetric per-token/head scales. Mixed steps dequantize
-the referenced KV into temporary tensors for FIA. This version keeps the
-same physical page reservation across formats.
+the referenced KV into temporary tensors for FIA.
+
+With `packed_pages=true`, BF16 pages store two byte planes in two storage
+units. INT8 pages use one unit with an FP32 scale per token and head.
+The scheduler admits each request against its format's physical cost.
+When an eligible resident request downshifts, its second units are available
+to new allocations. Each attention layer converts the resident data before
+writing newly allocated pages.
+
+Set `--max-model-len` explicitly. The pool must fit one max-length BF16
+request. Models with recurrent state can use fixed pages with
+`packed_pages=false`.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

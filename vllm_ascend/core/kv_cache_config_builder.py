@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -50,6 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     may_override_num_blocks,
 )
+from vllm_ascend.core.mixed_kv_arena import packed_page_bytes, use_packed_kv
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
@@ -226,6 +228,39 @@ def _plan_shared_backing(
     return groups
 
 
+def _packed_kv_specs(groups) -> dict[str, AttentionSpec]:
+    if len(groups) != 1 or groups[0].manager_cls is not FullAttentionManager:
+        raise ValueError("Packed KV requires one standard full-attention cache group.")
+    specs = groups[0].kv_cache_specs
+    if not specs or any(
+        type(spec) is not AttentionSpec
+        or spec.head_size_v != spec.head_size
+        or spec.head_size < 4
+        or spec.head_size % 4
+        for spec in specs.values()
+    ):
+        raise ValueError("Packed KV requires equal K/V head widths aligned to four.")
+    return specs
+
+
+def _packed_kv_config(groups, num_blocks: int) -> KVCacheConfig:
+    specs = _packed_kv_specs(groups)
+    num_units = num_blocks - 1  # Logical block zero remains vLLM's null block.
+    if num_units < 2:
+        raise ValueError("Insufficient budget for a packed BF16 KV page.")
+    total_bytes = num_units * sum(packed_page_bytes(spec) for spec in specs.values())
+    tensors = []
+    offset = 0
+    for name, spec in specs.items():
+        stride = packed_page_bytes(spec)
+        layer_size = num_units * stride
+        tensors.append(
+            KVCacheTensor(size=total_bytes, layers=[name], layer_stride=layer_size, block_stride=stride, offset=offset)
+        )
+        offset += layer_size
+    return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=tensors, kv_cache_groups=groups)
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -303,6 +338,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         ]
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
+        if use_packed_kv(vllm_config):
+            return _packed_kv_config(kv_cache_groups, num_blocks)
         if is_qsa_hisparse_enabled(vllm_config):
             # Core places the Host, device and dense MTP groups together.
             return super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
@@ -370,6 +407,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
     ) -> int | None:
         """Return the device memory cost per global block ID."""
+        if use_packed_kv(vllm_config):
+            # Include two int64 storage-unit indices per logical block on the device.
+            return 16 + sum(packed_page_bytes(spec) for spec in _packed_kv_specs(kv_cache_groups).values())
         extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
         if extra_config is not None and kv_cache_groups and get_cache_reuse_policy(vllm_config) is not None:
             probe = self.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)

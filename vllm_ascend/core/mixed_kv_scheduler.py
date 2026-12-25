@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.sched.output import KVCachePackedMetadata
 from vllm.v1.core.sched.scheduler import Scheduler
+
+from vllm_ascend.core.mixed_kv_arena import MixedKVArena
 
 REQUEST_KEY = "kv_cache_precision"
 PRECISIONS = ("bf16", "int8", "auto")
@@ -15,18 +20,80 @@ def request_precision(params) -> str:
     return precision
 
 
+class PackedKVCacheManager(KVCacheManager):
+    """Charge each allocation based on the request's effective format."""
+
+    def __init__(self, kv_cache_config, *args, **kwargs):
+        super().__init__(kv_cache_config, *args, **kwargs)
+        self.arena = MixedKVArena(kv_cache_config.num_blocks - 1)
+        (group,) = kv_cache_config.kv_cache_groups
+        self.page_size = group.block_size
+        self.downshifted_requests: set[str] = set()
+        if self.arena.free_pages("bf16") < cdiv(self.max_model_len, self.page_size):
+            raise ValueError("Packed KV needs enough BF16 pages for one max-length request. Reduce --max-model-len.")
+
+    @property
+    def usage(self) -> float:
+        return self.arena.used_units / self.arena.num_units
+
+    def precision(self, request) -> str:
+        requested = request_precision(request.sampling_params)
+        if requested == "auto":
+            return "int8" if request.request_id in self.downshifted_requests else "bf16"
+        return requested
+
+    def get_num_free_blocks_for_request(self, request) -> int:
+        return min(self.block_pool.get_num_free_blocks(), self.arena.free_pages(self.precision(request)))
+
+    def allocate_slots(self, request, *args, **kwargs):
+        blocks = super().allocate_slots(request, *args, **kwargs)
+        if blocks is not None:
+            (block_ids,) = blocks.get_block_ids()
+            self.arena.allocate(block_ids, self.precision(request))
+        return blocks
+
+    def free(self, request):
+        (block_ids,) = self.get_block_ids(request.request_id)
+        self.arena.free(block_ids)
+        super().free(request)
+
+    def downshift(self, request) -> None:
+        (block_ids,) = self.get_block_ids(request.request_id)
+        self.arena.downshift(block_ids, request.num_computed_tokens, self.page_size)
+        self.downshifted_requests.add(request.request_id)
+
+
 class MixedKVScheduler(Scheduler):
     """Select the format before dispatching each synchronous model step."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, vllm_config, *args, **kwargs):
         from vllm_ascend.ascend_config import MixedKVCacheConfig
 
-        self.mixed_kv = MixedKVCacheConfig(**self.vllm_config.additional_config["mixed_kv_cache_config"])
+        self.mixed_kv = MixedKVCacheConfig(**vllm_config.additional_config["mixed_kv_cache_config"])
+        if self.mixed_kv.packed_pages:
+            self.kv_cache_manager_cls = PackedKVCacheManager
+        super().__init__(vllm_config, *args, **kwargs)
         self.downshifted_requests: set[str] = set()
 
     def schedule(self, throttle_prefills: bool = False):
+        manager = self.kv_cache_manager
+        packed = isinstance(manager, PackedKVCacheManager)
+        if packed:
+            self._reclaim_packed_pages(manager)
         output = super().schedule(throttle_prefills)
+        if packed:
+            manager.downshifted_requests.difference_update(output.finished_req_ids)
+            if output.num_scheduled_tokens:
+                updates = manager.arena.take_updates()
+                output.kv_cache_packed_metadata = KVCachePackedMetadata(
+                    updates.pages, updates.downshifts, manager.arena.used_units, manager.arena.used_pages
+                )
+                output.kv_cache_request_formats = {
+                    request_id: (manager.precision(self.requests[request_id]), False)
+                    for request_id in output.num_scheduled_tokens
+                }
+            return output
+
         self.downshifted_requests.difference_update(output.finished_req_ids)
         if not output.num_scheduled_tokens:
             return output
@@ -52,6 +119,17 @@ class MixedKVScheduler(Scheduler):
             formats[request_id] = (effective, convert)
         output.kv_cache_request_formats = formats
         return output
+
+    def _reclaim_packed_pages(self, manager: PackedKVCacheManager) -> None:
+        for request in reversed(self.running):
+            if manager.usage < self.mixed_kv.downshift_watermark:
+                break
+            if (
+                request.num_computed_tokens >= self.mixed_kv.min_downshift_tokens
+                and request_precision(request.sampling_params) == "auto"
+                and request.request_id not in manager.downshifted_requests
+            ):
+                manager.downshift(request)
 
 
 def configure_mixed_kv(config, ascend_config) -> None:
@@ -99,4 +177,14 @@ def configure_mixed_kv(config, ascend_config) -> None:
     if missing := [name for name, passed in requirements.items() if not passed]:
         raise ValueError("Mixed KV configuration requires " + ", ".join(missing) + ".")
 
+    if ascend_config.mixed_kv_cache_config.packed_pages and (
+        cache.enable_extensible_kv_cache
+        or model.original_max_model_len == -1
+        or config.attention_config.hisparse_config is not None
+    ):
+        raise ValueError("Packed KV needs an explicit max model length and a fixed device cache budget.")
+
+    additional = config.additional_config["mixed_kv_cache_config"]
+    additional["enabled"] = True
+    additional["packed_pages"] = ascend_config.mixed_kv_cache_config.packed_pages
     scheduler.scheduler_cls = "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler"

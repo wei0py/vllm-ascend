@@ -47,7 +47,7 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.mixed_kv import active_mixed_kv_step, forward_mixed_kv
+from vllm_ascend.attention.mixed_kv import active_mixed_kv_step, forward_mixed_kv, forward_packed_warmup
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -1484,7 +1484,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
-        if self.mixed_kv_enabled and (step := active_mixed_kv_step.get()) is not None and step.uses_int8:
+        step = active_mixed_kv_step.get() if self.mixed_kv_enabled else None
+        if step is not None and (step.uses_int8 or step.packed is not None):
             if (
                 self.attn_type != AttentionType.DECODER
                 or self.kv_sharing_target_layer_name is not None
@@ -1494,6 +1495,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ):
                 raise ValueError("Mixed KV requires full causal attention with a dedicated cache.")
             return forward_mixed_kv(self, step, query, key, value, kv_cache, attn_metadata, output)
+        if self.mixed_kv_enabled and step is None and len(kv_cache) == 2 and kv_cache[0].dtype == torch.uint8:
+            return forward_packed_warmup(self, query, key, value, attn_metadata, output)
 
         # Initialize key_cache and value_cache from kv_cache if not already set.
         # This is needed for DecodeOnly mode where key/value are None but we still

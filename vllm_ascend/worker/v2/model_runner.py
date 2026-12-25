@@ -77,7 +77,7 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
-from vllm_ascend.attention.mixed_kv import MixedKVStep, active_mixed_kv_step
+from vllm_ascend.attention.mixed_kv import MixedKVStep, active_mixed_kv_step, prepare_packed_kv_step
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -187,6 +187,7 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         self._mixed_kv_forward_id = 0
+        self._packed_kv_addresses: torch.Tensor | None = None
         model_config = getattr(vllm_config, "model_config", None)
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
         if self._is_diffusion_gemma:
@@ -486,6 +487,10 @@ class NPUModelRunner(GPUModelRunner):
     def get_kv_cache_layer_configs(self):
         configs = get_kv_cache_layer_configs(self.vllm_config)
         if self.ascend_config.mixed_kv_cache_config.enabled:
+            if self.ascend_config.mixed_kv_cache_config.packed_pages and any(
+                type(layer.spec) is not AttentionSpec for layer in configs.values()
+            ):
+                raise ValueError("Packed KV needs full attention in every cache layer.")
             layers = self.compilation_config.static_forward_context
             if not any(type(layer.spec) is AttentionSpec for layer in configs.values()):
                 raise ValueError("Mixed KV needs at least one standard full attention layer.")
@@ -579,6 +584,10 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
         self._cow_page_views = {}
+        if self.ascend_config.mixed_kv_cache_config.enabled and self.ascend_config.mixed_kv_cache_config.packed_pages:
+            self._packed_kv_addresses = torch.empty(
+                (kv_cache_config.num_blocks, 2), dtype=torch.long, device=self.device
+            )
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -906,7 +915,7 @@ class NPUModelRunner(GPUModelRunner):
                     **profile_kwargs,
                 )
                 if mixed_enabled and (step := active_mixed_kv_step.get()) is not None:
-                    if step.uses_int8 and not step.attention_layers:
+                    if (step.uses_int8 or step.packed is not None) and not step.attention_layers:
                         raise RuntimeError("The configured backend did not execute mixed KV attention.")
                     self._mixed_kv_forward_id += 1
                     if self.ascend_config.mixed_kv_cache_config.trace:
@@ -919,6 +928,16 @@ class NPUModelRunner(GPUModelRunner):
                                     "decode": step.decode_request_ids,
                                     "formats": step.formats,
                                     "attention_layers": step.attention_layers,
+                                    "packed_used_units": step.packed.used_units if step.packed is not None else None,
+                                    "packed_used_pages": (step.packed.used_pages if step.packed is not None else None),
+                                    "packed_total_units": (
+                                        step.packed.addresses.shape[0] - 1 if step.packed is not None else None
+                                    ),
+                                    "packed_downshift_tokens": (
+                                        step.packed.conversions[0].numel()
+                                        if step.packed is not None and step.packed.conversions is not None
+                                        else 0
+                                    ),
                                 }
                             ),
                         )
@@ -1424,7 +1443,13 @@ class NPUModelRunner(GPUModelRunner):
                 for request_id, is_prefill in zip(req_ids, batch.is_prefilling_np, strict=True)
                 if not is_prefill
             )
-            active_mixed_kv_step.set(MixedKVStep(req_ids, formats, decode_ids))
+            step = MixedKVStep(req_ids, formats, decode_ids)
+            if self._packed_kv_addresses is not None:
+                packed_meta = scheduler_output.kv_cache_packed_metadata
+                if packed_meta is None:
+                    raise RuntimeError("The scheduler did not dispatch packed KV placement metadata.")
+                step.packed = prepare_packed_kv_step(self._packed_kv_addresses, packed_meta)
+            active_mixed_kv_step.set(step)
         return batch
 
     def _lmhead_tp_max_num_logits(self) -> int:

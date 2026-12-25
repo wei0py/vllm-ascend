@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from tests.ut.attention.test_mixed_kv import _reference_fia
+from vllm_ascend.attention.mixed_kv import (
+    MixedKVStep,
+    forward_mixed_kv,
+    prepare_packed_kv_step,
+    read_packed_bf16,
+    read_packed_int8,
+    write_packed_bf16,
+)
+from vllm_ascend.core.mixed_kv_arena import MixedKVArena
+
+
+def test_downshift_releases_a_unit_for_another_request_in_the_same_forward():
+    arena = MixedKVArena(4)
+    arena.allocate([1, 2], "bf16")
+    original = arena.take_updates().pages
+    assert arena.free_pages("int8") == 0
+
+    arena.downshift([1], resident_tokens=1, block_size=2)
+    assert arena.free_pages("int8") == 1
+    assert arena.free_pages("bf16") == 0
+    arena.allocate([3], "int8")
+    updates = arena.take_updates()
+    assert updates.pages[3][0] == original[1][1]
+    assert arena.used_units == 4
+
+    addresses = torch.full((5, 2), -1, dtype=torch.long)
+    addresses[1:3] = torch.tensor([original[1], original[2]])
+    packed = prepare_packed_kv_step(
+        addresses,
+        SimpleNamespace(
+            page_updates=updates.pages,
+            downshifts=updates.downshifts,
+            used_units=arena.used_units,
+            used_pages=arena.used_pages,
+        ),
+    )
+    generator = torch.Generator().manual_seed(31)
+    keys, values = torch.randn(2, 5, 1, 8, generator=generator, dtype=torch.bfloat16)
+    query = torch.randn(3, 1, 8, generator=generator, dtype=torch.bfloat16)
+    old_base, old_extra = torch.tensor([original[1], original[2]]).unbind(-1)
+    offset = torch.zeros(2, dtype=torch.long)
+    # Interleaved component planes match the strided NPU backing.
+    cache_k, cache_v = torch.zeros(4, 2, 2, 1, 12, dtype=torch.uint8).unbind(1)
+    for cache, data in ((cache_k, keys), (cache_v, values)):
+        write_packed_bf16(cache, old_base, old_extra, offset, data[[0, 2]])
+        assert torch.equal(read_packed_bf16(cache, old_base, old_extra, offset), data[[0, 2]])
+
+    step = MixedKVStep(
+        ("downshift", "high", "new-low"),
+        {"downshift": ("int8", False), "high": ("bf16", False), "new-low": ("int8", False)},
+        packed=packed,
+    )
+    metadata = SimpleNamespace(
+        causal=True,
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[2, 2, 1],
+        block_tables=torch.tensor([[1], [2], [3]], dtype=torch.int32),
+        slot_mapping=torch.tensor([3, 5, 6]),
+        attn_mask=None,
+    )
+    impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
+    with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
+        result = forward_mixed_kv(
+            impl, step, query, keys[[1, 3, 4]], values[[1, 3, 4]], (cache_k, cache_v), metadata, torch.empty_like(query)
+        )
+
+    ref, _ = _reference_fia(
+        query=query,
+        key=keys,
+        value=values,
+        actual_seq_lengths=[1, 2, 3],
+        actual_seq_lengths_kv=[2, 4, 5],
+        scale=impl.scale,
+    )
+    torch.testing.assert_close(result[[0, 2]], ref[[0, 2]], atol=0.025, rtol=0.025)
+    torch.testing.assert_close(result[1], ref[1], atol=0, rtol=0)
+    torch.testing.assert_close(
+        read_packed_int8(cache_v, torch.tensor([addresses[1, 0], addresses[3, 0]]), offset),
+        values[[0, 4]],
+        atol=0.01,
+        rtol=0.02,
+    )
+    assert step.attention_layers == 1
+
+
+@pytest.mark.parametrize("resident_tokens", [0, 3])
+def test_releasing_logical_block_cancels_pending_conversion(resident_tokens):
+    arena = MixedKVArena(2)
+    arena.allocate([1], "bf16")
+    old = arena.take_updates().pages[1]
+    arena.downshift([1], resident_tokens=resident_tokens, block_size=4)
+    arena.free([1])
+    arena.allocate([1], "bf16")
+    updates = arena.take_updates()
+
+    assert updates.downshifts == []
+    assert set(updates.pages[1]) == set(old)
+    assert arena.used_units == 2
+
+
+def test_insufficient_capacity_does_not_mutate_the_arena():
+    arena = MixedKVArena(3)
+    arena.allocate([1], "bf16")
+    with pytest.raises(RuntimeError, match="exceeds its admitted capacity"):
+        arena.allocate([2], "bf16")
+    arena.allocate([2], "int8")
+    assert len(arena.take_updates().pages) == 2
+    assert arena.used_units == 3
+
+
+def test_vllm_admission_can_use_a_reclaimed_packed_unit():
+    from vllm import SamplingParams
+    from vllm.v1.core.sched.output import KVCachePackedMetadata, SchedulerOutput
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.request import Request
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    from vllm_ascend.core.mixed_kv_scheduler import PackedKVCacheManager
+
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
+    config = KVCacheConfig(num_blocks=5, kv_cache_tensors=[], kv_cache_groups=[group])
+    manager = PackedKVCacheManager(
+        config, max_model_len=8, scheduler_block_size=4, hash_block_size=4, enable_caching=False
+    )
+
+    def request(name, precision):
+        params = SamplingParams(max_tokens=4, extra_args={"kv_cache_precision": precision})
+        return Request(request_id=name, prompt_token_ids=[1] * 4, sampling_params=params, pooling_params=None)
+
+    auto = request("a", "auto")
+    high = request("b", "bf16")
+    low = request("c", "int8")
+    assert manager.allocate_slots(auto, 4) is not None
+    assert manager.allocate_slots(high, 4) is not None
+    assert manager.block_pool.get_num_free_blocks() == 2
+    assert manager.allocate_slots(low, 4, full_sequence_must_fit=True) is None
+
+    first = manager.arena.take_updates()
+    auto.num_computed_tokens = 4
+    manager.downshift(auto)
+    assert manager.allocate_slots(low, 4, full_sequence_must_fit=True) is not None
+    second = manager.arena.take_updates()
+    auto_page = manager.get_block_ids("a")[0][0]
+    low_page = manager.get_block_ids("c")[0][0]
+    assert second.pages[low_page][0] == first.pages[auto_page][1]
+
+    output = SchedulerOutput.make_empty()
+    payload = KVCachePackedMetadata(second.pages, second.downshifts, manager.arena.used_units, manager.arena.used_pages)
+    output.kv_cache_packed_metadata = payload
+    decoded = MsgpackDecoder().decode(MsgpackEncoder().encode(output))
+    assert decoded["kv_cache_packed_metadata"]["used_pages"] == 3
+    assert MsgpackDecoder(KVCachePackedMetadata).decode(MsgpackEncoder().encode(payload)) == payload
+
+    for req in (auto, high, low):
+        manager.free(req)
+    assert manager.arena.used_units == 0
+    assert manager.block_pool.get_num_free_blocks() == 4

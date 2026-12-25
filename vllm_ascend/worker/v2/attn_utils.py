@@ -97,6 +97,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     requires_padded_page_layout,
 )
+from vllm_ascend.core.mixed_kv_arena import use_packed_kv
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1709,6 +1710,23 @@ def _can_use_unified_kv_cache(
     return True
 
 
+def _allocate_packed_kv_cache(kv_cache_config, device, kernel_block_sizes) -> dict[str, Any]:
+    (group,) = kv_cache_config.kv_cache_groups
+    if tuple(kernel_block_sizes) != (group.block_size,):
+        raise ValueError("Packed KV requires equal scheduler and kernel block sizes.")
+    num_units = kv_cache_config.num_blocks - 1
+    descriptors = kv_cache_config.kv_cache_tensors
+    backing = torch.empty(descriptors[0].size, dtype=torch.uint8, device=device)
+    caches = {}
+    for descriptor in descriptors:
+        (name,) = descriptor.layers
+        spec = group.kv_cache_specs[name]
+        raw = backing.narrow(0, descriptor.offset, descriptor.layer_stride)
+        raw = raw.view(num_units, 2, spec.block_size, spec.num_kv_heads, spec.head_size + 4)
+        caches[name] = raw.unbind(1)
+    return caches
+
+
 def allocate_kv_cache_main(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1727,6 +1745,10 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
+    if use_packed_kv(vllm_config):
+        if get_shared_kv_cache_layers(vllm_config):
+            raise ValueError("Packed KV requires dedicated cache ownership for each attention layer.")
+        return _allocate_packed_kv_cache(kv_cache_config, device, kernel_block_sizes)
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 

@@ -22,13 +22,17 @@ def probe(args):
         enable_prefix_caching=False,
         tensor_parallel_size=1,
         max_model_len=2048,
+        block_size=128,
+        num_gpu_blocks_override=33 if args.packed else None,
         max_num_seqs=4,
         max_num_batched_tokens=512,
+        enable_chunked_prefill=True,
         gpu_memory_utilization=args.memory_utilization,
         additional_config={
             "mixed_kv_cache_config": {
                 "enabled": True,
                 "trace": True,
+                "packed_pages": args.packed,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
             }
@@ -36,7 +40,9 @@ def probe(args):
     )
     tokenizer = llm.get_tokenizer()
     seed_tokens = tokenizer.encode("Read the records and return the final status. ", add_special_tokens=False)
-    prompts = [{"prompt_token_ids": (seed_tokens * count)[:count]} for count in (288, 416)]
+    # Admit auto first so it has a BF16 prefix to downshift before the other request arrives at admission.
+    requests = ((args.mode, 1190), ("bf16", 1100)) if args.packed else (("bf16", 288), (args.mode, 416))
+    prompts = [{"prompt_token_ids": (seed_tokens * count)[:count]} for _, count in requests]
     params = [
         SamplingParams(
             temperature=0,
@@ -45,7 +51,7 @@ def probe(args):
             ignore_eos=True,
             extra_args={"kv_cache_precision": precision},
         )
-        for precision in ("bf16", args.mode)
+        for precision, _ in requests
     ]
     result = llm.generate(prompts, params, use_tqdm=False)
     assert len(result) == 2
@@ -53,9 +59,10 @@ def probe(args):
     print("Both requests generated 16 tokens.")
 
 
-def verify(log_path, mode):
+def verify(log_path, mode, packed=False):
     mixed_steps = []
     conversions = []
+    capacity_steps = []
     with Path(log_path).open(errors="replace") as stream:
         for line in stream:
             _, marker, payload = line.partition(TRACE_PREFIX)
@@ -69,13 +76,22 @@ def verify(log_path, mode):
             decode_formats = {formats[request_id][0] for request_id in record["decode"]}
             if decode_formats == {"bf16", "int8"}:
                 mixed_steps.append(forward_id)
-            if any(convert for _, convert in formats.values()):
+                if packed:
+                    used = record["packed_used_units"]
+                    total = record["packed_total_units"]
+                    if used <= total < 2 * record["packed_used_pages"]:
+                        capacity_steps.append(forward_id)
+            if record.get("packed_downshift_tokens", 0) or any(convert for _, convert in formats.values()):
                 conversions.append(forward_id)
     if not mixed_steps:
         raise SystemExit(f"No same-forward BF16/INT8 decode verified in {log_path}")
     if mode == "auto" and not conversions:
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
+    if packed and not capacity_steps:
+        raise SystemExit(f"No mixed decode exceeded all-BF16 capacity within the packed budget in {log_path}")
     print(f"Verified mixed decode forwards: {', '.join(mixed_steps)}")
+    if capacity_steps:
+        print(f"Verified decode beyond all-BF16 capacity: {', '.join(capacity_steps)}")
     if conversions:
         print(f"Verified resident conversions: {', '.join(conversions)}")
     print(f"Worker trace: {log_path}")
@@ -86,6 +102,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--mode", choices=("int8", "auto"), default="int8")
     parser.add_argument("--memory-utilization", type=float, default=0.5)
+    parser.add_argument("--packed", action="store_true", help="Use a 32-unit packed cache on a full-attention model")
     parser.add_argument("--log", required=True, type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -101,7 +118,7 @@ def main():
         )
     if result.returncode:
         raise SystemExit(f"Ascend worker failed with status {result.returncode}. See {args.log}")
-    verify(args.log, args.mode)
+    verify(args.log, args.mode, args.packed)
 
 
 if __name__ == "__main__":

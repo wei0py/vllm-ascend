@@ -666,6 +666,7 @@ class ExpertOffloadConfig:
 @config
 class MixedKVCacheConfig:
     enabled: bool = False
+    packed_pages: bool = False
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
     min_downshift_tokens: int = Field(default=1024, ge=1)
     trace: bool = False
