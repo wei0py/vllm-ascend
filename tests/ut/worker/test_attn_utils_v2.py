@@ -10,11 +10,13 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheTensor,
     KVQuantMode,
     MambaSpec,
@@ -55,7 +57,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
+from vllm_ascend.core.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main, _packed_kv_config
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -83,6 +85,56 @@ class SparseAttentionBackend(AscendAttentionBackend):
     @classmethod
     def is_sparse(cls) -> bool:
         return True
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
+def test_packed_attention_reuse_preserves_native_gdn_state(layout):
+    from vllm_ascend.attention.mixed_kv import read_packed_bf16, write_packed_bf16, write_packed_int8
+    from vllm_ascend.core.mixed_kv_arena import MixedKVArena, packed_page_bytes
+
+    conf = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout, prefix_cache_retention_interval=None),
+    )
+    attn_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    gdn_spec = MambaSpec(
+        block_size=8,
+        shapes=((4,), (8,)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    gdn_group = KVCacheGroup.from_layers({name: MambaManager.layer_config(gdn_spec) for name in ("gdn.0", "gdn.1")})
+    attn_group = KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(attn_spec)})
+    groups = [gdn_group, attn_group]
+    config = _packed_kv_config(conf, groups, num_blocks=4)
+    caches = attn_utils._allocate_packed_kv_cache(config, torch.device("cpu"))
+    assert (
+        caches["attn"][0].untyped_storage().nbytes() == 3 * packed_page_bytes(attn_spec) + 8 * gdn_spec.page_size_bytes
+    )
+    for number, name in enumerate(gdn_group.layer_names, start=1):
+        conv, state = caches[name]
+        assert conv.dtype == torch.bfloat16 and state.dtype == torch.float32
+        assert not conv.any() and not state.any()
+        conv[-1].fill_(number)
+        state[-1].fill_(number + 10)
+
+    arena = MixedKVArena(3)
+    arena.allocate([1], "bf16")
+    (base, refinement) = arena.take_updates().pages[1]
+    indices = torch.tensor([base]), torch.tensor([refinement]), torch.tensor([0])
+    data = torch.arange(8, dtype=torch.bfloat16).view(1, 1, 8)
+    for cache in caches["attn"]:
+        write_packed_bf16(cache, *indices, data)
+    arena.downshift([1], resident_tokens=1, block_size=4)
+    arena.allocate([2], "int8")
+    assert arena.take_updates().pages[2] == (refinement, -1)
+    for cache in caches["attn"]:
+        write_packed_int8(cache, indices[0], indices[2], read_packed_bf16(cache, *indices))
+        write_packed_int8(cache, indices[1], indices[2], data + 1)
+    for number, name in enumerate(gdn_group.layer_names, start=1):
+        conv, state = caches[name]
+        assert torch.all(conv[-1] == number)
+        assert torch.all(state[-1] == number + 10)
 
 
 def _mock_full_cache(spec, *, is_draft=False):

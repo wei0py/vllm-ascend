@@ -43,7 +43,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -81,6 +81,7 @@ from vllm_ascend.attention.mixed_kv import MixedKVStep, active_mixed_kv_step, pr
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.mixed_kv_arena import packed_attention_group_id, supports_mixed_kv_attention
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -188,6 +189,7 @@ class NPUModelRunner(GPUModelRunner):
         self.ascend_config = get_ascend_config()
         self._mixed_kv_forward_id = 0
         self._packed_kv_addresses: torch.Tensor | None = None
+        self._packed_kv_attention_group_id: int | None = None
         model_config = getattr(vllm_config, "model_config", None)
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
         if self._is_diffusion_gemma:
@@ -487,21 +489,16 @@ class NPUModelRunner(GPUModelRunner):
     def get_kv_cache_layer_configs(self):
         configs = get_kv_cache_layer_configs(self.vllm_config)
         if self.ascend_config.mixed_kv_cache_config.enabled:
-            if self.ascend_config.mixed_kv_cache_config.packed_pages and any(
-                type(layer.spec) is not AttentionSpec for layer in configs.values()
-            ):
-                raise ValueError("Packed KV needs full attention in every cache layer.")
             layers = self.compilation_config.static_forward_context
-            if not any(type(layer.spec) is AttentionSpec for layer in configs.values()):
+            if not any(supports_mixed_kv_attention(layer.spec) for layer in configs.values()):
                 raise ValueError("Mixed KV needs at least one standard full attention layer.")
             for name, layer in configs.items():
                 if isinstance(layer.spec, MambaSpec):
                     continue
                 if (
-                    type(layer.spec) is not AttentionSpec
+                    not supports_mixed_kv_attention(layer.spec)
                     or layer.manager_cls is not FullAttentionManager
                     or layers[name].get_attn_backend() is not AscendAttentionBackend
-                    or layer.spec.head_size > 256
                 ):
                     raise ValueError(f"Mixed KV does not support the cache layout or backend of {name}.")
         draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
@@ -536,9 +533,10 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        packed_group_id = getattr(self, "_packed_kv_attention_group_id", None)
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=(g for groups in all_groups for g in groups if g.kv_cache_group_id != packed_group_id),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
@@ -585,6 +583,7 @@ class NPUModelRunner(GPUModelRunner):
     ) -> None:
         self._cow_page_views = {}
         if self.ascend_config.mixed_kv_cache_config.enabled and self.ascend_config.mixed_kv_cache_config.packed_pages:
+            self._packed_kv_attention_group_id = packed_attention_group_id(kv_cache_config.kv_cache_groups)
             self._packed_kv_addresses = torch.empty(
                 (kv_cache_config.num_blocks, 2), dtype=torch.long, device=self.device
             )
@@ -1448,7 +1447,11 @@ class NPUModelRunner(GPUModelRunner):
                 packed_meta = scheduler_output.kv_cache_packed_metadata
                 if packed_meta is None:
                     raise RuntimeError("The scheduler did not dispatch packed KV placement metadata.")
-                step.packed = prepare_packed_kv_step(self._packed_kv_addresses, packed_meta)
+                attention_id = self._packed_kv_attention_group_id
+                assert attention_id is not None
+                step.packed = prepare_packed_kv_step(
+                    self._packed_kv_addresses, packed_meta, self.kernel_block_sizes[attention_id]
+                )
             active_mixed_kv_step.set(step)
         return batch
 

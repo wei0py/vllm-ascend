@@ -29,6 +29,7 @@ class PackedKVStep:
     conversions: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
     used_units: int
     used_pages: int
+    kernel_block_size: int | None = None
 
 
 @dataclass
@@ -81,7 +82,7 @@ def _indices(values: list[int] | list[tuple[int, int]], like: torch.Tensor) -> t
     return torch.tensor(values, dtype=torch.long, device="cpu").to(like.device, non_blocking=True)
 
 
-def prepare_packed_kv_step(addresses: torch.Tensor, metadata) -> PackedKVStep:
+def prepare_packed_kv_step(addresses: torch.Tensor, metadata, kernel_block_size: int | None = None) -> PackedKVStep:
     if metadata.page_updates:
         logical_ids = _indices(list(metadata.page_updates), addresses)
         placements = _indices(list(metadata.page_updates.values()), addresses)
@@ -98,7 +99,7 @@ def prepare_packed_kv_step(addresses: torch.Tensor, metadata) -> PackedKVStep:
             starts, runs, output_size=total
         )
         conversions = (base_units, extra_units, offsets)
-    return PackedKVStep(addresses, conversions, metadata.used_units, metadata.used_pages)
+    return PackedKVStep(addresses, conversions, metadata.used_units, metadata.used_pages, kernel_block_size)
 
 
 def _packed_views(cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -154,6 +155,9 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
     if len(query_ends) != len(step.request_ids) or len(seq_lens) != len(step.request_ids):
         raise RuntimeError("Mixed KV requires one unpadded metadata row per request.")
     table = metadata.block_tables
+    kernel_size = step.packed.kernel_block_size if step.packed is not None else None
+    kernel_size = kernel_size or block_size
+    kernel_blocks_per_page = block_size // kernel_size
     query_starts = [0, *query_ends[:-1]]
     plans = []
     for precision in ("bf16", "int8"):
@@ -187,14 +191,19 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
         row_ids = torch.repeat_interleave(_indices(request_rows, table), repeats, output_size=kv_start)
         starts = torch.repeat_interleave(_indices([0, *kv_ends[:-1]], table), repeats, output_size=kv_start)
         position_ids = torch.arange(kv_start, device=table.device) - starts
-        block_offsets = position_ids // block_size
-        pages = table[row_ids, block_offsets].long()
+        pages = table[row_ids, position_ids // kernel_size].long()
+        offsets = position_ids % kernel_size
+        # The metadata table may use virtual kernel blocks. Slot mappings
+        # and arena placements still address manager blocks.
+        if kernel_blocks_per_page > 1:
+            offsets = pages % kernel_blocks_per_page * kernel_size + offsets
+            pages = pages // kernel_blocks_per_page
         plans.append(
             FormatBatch(
                 precision,
                 _indices(query_rows, table),
                 pages,
-                position_ids % block_size,
+                offsets,
                 _indices(conversions, table),
                 list(accumulate(query_lens)),
                 kv_ends,

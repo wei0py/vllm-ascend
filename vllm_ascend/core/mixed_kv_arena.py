@@ -5,10 +5,48 @@
 
 from dataclasses import dataclass
 
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
+
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+
 
 def use_packed_kv(vllm_config) -> bool:
     config = (vllm_config.additional_config or {}).get("mixed_kv_cache_config", {})
     return config.get("enabled") is True and config.get("packed_pages") is True
+
+
+def supports_mixed_kv_attention(spec) -> bool:
+    return (
+        type(spec) in (AttentionSpec, FullAttentionSpec)
+        and spec.tokens_per_state == 1
+        and spec.head_size_v == spec.head_size
+        and 4 <= spec.head_size <= 256
+        and spec.head_size % 4 == 0
+        and not getattr(spec, "non_causal", False)
+        and getattr(spec, "sliding_window", None) is None
+        and getattr(spec, "attention_chunk_size", None) is None
+    )
+
+
+def packed_attention_group_id(groups) -> int:
+    attention_groups = [i for i, group in enumerate(groups) if group.manager_cls is FullAttentionManager]
+    if len(attention_groups) != 1:
+        raise ValueError("Packed KV requires one standard full-attention cache group.")
+    (attention_id,) = attention_groups
+    for group_id, group in enumerate(groups):
+        if group_id == attention_id:
+            if not group.kv_cache_specs or any(
+                not supports_mixed_kv_attention(spec) for spec in group.kv_cache_specs.values()
+            ):
+                raise ValueError("Packed KV requires causal full attention with equal K/V head widths aligned to four.")
+        elif group.manager_cls is not MambaManager or any(
+            not isinstance(spec, MambaSpec) or spec.mamba_type is not MambaAttentionBackendEnum.GDN_ATTN
+            for spec in group.kv_cache_specs.values()
+        ):
+            raise ValueError("Packed KV supports only native GDN groups alongside full attention.")
+    return attention_id
 
 
 def packed_page_bytes(spec) -> int:

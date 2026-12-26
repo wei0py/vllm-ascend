@@ -19,7 +19,8 @@ from vllm_ascend.attention.mixed_kv import (
 from vllm_ascend.core.mixed_kv_arena import MixedKVArena
 
 
-def test_downshift_releases_a_unit_for_another_request_in_the_same_forward():
+@pytest.mark.parametrize("kernel_block_size", [1, 2])
+def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kernel_block_size):
     arena = MixedKVArena(4)
     arena.allocate([1, 2], "bf16")
     original = arena.take_updates().pages
@@ -43,6 +44,7 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward():
             used_units=arena.used_units,
             used_pages=arena.used_pages,
         ),
+        kernel_block_size,
     )
     generator = torch.Generator().manual_seed(31)
     keys, values = torch.randn(2, 5, 1, 8, generator=generator, dtype=torch.bfloat16)
@@ -60,11 +62,14 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward():
         {"downshift": ("int8", False), "high": ("bf16", False), "new-low": ("int8", False)},
         packed=packed,
     )
+    block_tables = torch.arange(1, 4, dtype=torch.int32).unsqueeze(-1)
+    if kernel_block_size == 1:
+        block_tables = block_tables * 2 + torch.arange(2, dtype=torch.int32)
     metadata = SimpleNamespace(
         causal=True,
         actual_seq_lengths_q=[1, 2, 3],
         seq_lens_list=[2, 2, 1],
-        block_tables=torch.tensor([[1], [2], [3]], dtype=torch.int32),
+        block_tables=block_tables,
         slot_mapping=torch.tensor([3, 5, 6]),
         attn_mask=None,
     )
@@ -167,3 +172,65 @@ def test_vllm_admission_can_use_a_reclaimed_packed_unit():
         manager.free(req)
     assert manager.arena.used_units == 0
     assert manager.block_pool.get_num_free_blocks() == 4
+
+
+@pytest.mark.parametrize("attention_first", [True, False])
+@pytest.mark.parametrize("full_sequence_must_fit", [False, True])
+def test_gdn_blocks_use_only_logical_capacity(attention_first, full_sequence_must_fit):
+    from vllm import SamplingParams
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+    from vllm.v1.request import Request
+
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.core.mixed_kv_scheduler import PackedKVCacheManager
+
+    attention = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    gdn = MambaSpec(
+        block_size=8, shapes=((4,),), dtypes=(torch.float32,), mamba_type=MambaAttentionBackendEnum.GDN_ATTN
+    )
+    groups = [
+        KVCacheGroup.from_layers({"attention": FullAttentionManager.layer_config(attention)}),
+        KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(gdn)}),
+    ]
+    if not attention_first:
+        groups.reverse()
+    config = KVCacheConfig(num_blocks=9, kv_cache_tensors=[], kv_cache_groups=groups)
+    manager = PackedKVCacheManager(
+        config, max_model_len=8, scheduler_block_size=8, hash_block_size=4, enable_caching=False
+    )
+
+    def request(name, precision, num_tokens):
+        return Request(
+            request_id=name,
+            prompt_token_ids=[1] * num_tokens,
+            sampling_params=SamplingParams(max_tokens=4, extra_args={"kv_cache_precision": precision}),
+            pooling_params=None,
+        )
+
+    auto = request("auto", "auto", 8)
+    high = request("high", "bf16", 8)
+    new = request("new", "bf16", 4)
+    assert manager.allocate_slots(auto, 8) is not None
+    assert manager.allocate_slots(high, 8) is not None
+    assert manager.arena.used_units == 8
+    assert manager.block_pool.get_num_free_blocks() == 2
+    assert manager.allocate_slots(new, 4, full_sequence_must_fit=full_sequence_must_fit) is None
+
+    initial = manager.arena.take_updates()
+    attention_id = 0 if attention_first else 1
+    assignments = manager.get_block_ids("auto")
+    released = {initial.pages[page][1] for page in assignments[attention_id]}
+    auto.num_computed_tokens = 8
+    manager.downshift(auto)
+    assert manager.arena.free_pages("bf16") == 1
+    assert manager.allocate_slots(new, 4, full_sequence_must_fit=full_sequence_must_fit) is not None
+    updates = manager.arena.take_updates()
+    (new_page,) = manager.get_block_ids("new")[attention_id]
+    assert set(updates.pages[new_page]) == released
+    assert manager.get_block_ids("auto")[1 - attention_id] == assignments[1 - attention_id]
+    for req in (auto, high, new):
+        manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == 8
+    assert manager.arena.used_units == 0

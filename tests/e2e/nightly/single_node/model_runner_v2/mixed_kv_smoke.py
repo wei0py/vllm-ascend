@@ -23,7 +23,7 @@ def probe(args):
         tensor_parallel_size=1,
         max_model_len=2048,
         block_size=128,
-        num_gpu_blocks_override=33 if args.packed else None,
+        num_gpu_blocks_override=33 if args.check_capacity else None,
         max_num_seqs=4,
         max_num_batched_tokens=512,
         enable_chunked_prefill=True,
@@ -59,7 +59,7 @@ def probe(args):
     print("Both requests generated 16 tokens.")
 
 
-def verify(log_path, mode, packed=False):
+def verify(log_path, mode, packed=False, check_capacity=False):
     mixed_steps = []
     conversions = []
     capacity_steps = []
@@ -71,6 +71,8 @@ def verify(log_path, mode, packed=False):
             record, _ = json.JSONDecoder().raw_decode(payload)
             if record["attention_layers"] == 0:
                 continue
+            if packed and record.get("packed_total_units") is None:
+                raise SystemExit(f"The worker did not report a packed KV arena in {log_path}")
             forward_id = str(record["id"])
             formats = record["formats"]
             decode_formats = {formats[request_id][0] for request_id in record["decode"]}
@@ -87,7 +89,7 @@ def verify(log_path, mode, packed=False):
         raise SystemExit(f"No same-forward BF16/INT8 decode verified in {log_path}")
     if mode == "auto" and not conversions:
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
-    if packed and not capacity_steps:
+    if check_capacity and not capacity_steps:
         raise SystemExit(f"No mixed decode exceeded all-BF16 capacity within the packed budget in {log_path}")
     print(f"Verified mixed decode forwards: {', '.join(mixed_steps)}")
     if capacity_steps:
@@ -102,10 +104,15 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--mode", choices=("int8", "auto"), default="int8")
     parser.add_argument("--memory-utilization", type=float, default=0.5)
-    parser.add_argument("--packed", action="store_true", help="Use a 32-unit packed cache on a full-attention model")
+    parser.add_argument("--packed", action="store_true", help="Use the packed attention cache")
+    parser.add_argument(
+        "--check-capacity", action="store_true", help="Require mixed decode beyond the 32-unit arena's BF16 capacity"
+    )
     parser.add_argument("--log", required=True, type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.check_capacity and not args.packed:
+        parser.error("--check-capacity requires --packed")
     if args.worker:
         probe(args)
         return
@@ -118,7 +125,7 @@ def main():
         )
     if result.returncode:
         raise SystemExit(f"Ascend worker failed with status {result.returncode}. See {args.log}")
-    verify(args.log, args.mode, args.packed)
+    verify(args.log, args.mode, args.packed, args.check_capacity)
 
 
 if __name__ == "__main__":

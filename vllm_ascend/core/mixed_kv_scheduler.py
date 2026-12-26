@@ -6,7 +6,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import KVCachePackedMetadata
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from vllm_ascend.core.mixed_kv_arena import MixedKVArena
+from vllm_ascend.core.mixed_kv_arena import MixedKVArena, packed_attention_group_id
 
 REQUEST_KEY = "kv_cache_precision"
 PRECISIONS = ("bf16", "int8", "auto")
@@ -26,8 +26,9 @@ class PackedKVCacheManager(KVCacheManager):
     def __init__(self, kv_cache_config, *args, **kwargs):
         super().__init__(kv_cache_config, *args, **kwargs)
         self.arena = MixedKVArena(kv_cache_config.num_blocks - 1)
-        (group,) = kv_cache_config.kv_cache_groups
-        self.page_size = group.block_size
+        self.attention_group_id = packed_attention_group_id(kv_cache_config.kv_cache_groups)
+        self.attention_manager = self.coordinator.single_type_managers[self.attention_group_id]
+        self.page_size = self.attention_manager.block_size
         self.downshifted_requests: set[str] = set()
         if self.arena.free_pages("bf16") < cdiv(self.max_model_len, self.page_size):
             raise ValueError("Packed KV needs enough BF16 pages for one max-length request. Reduce --max-model-len.")
@@ -42,23 +43,24 @@ class PackedKVCacheManager(KVCacheManager):
             return "int8" if request.request_id in self.downshifted_requests else "bf16"
         return requested
 
-    def get_num_free_blocks_for_request(self, request) -> int:
-        return min(self.block_pool.get_num_free_blocks(), self.arena.free_pages(self.precision(request)))
+    def has_storage_for_request(self, request, num_tokens: int) -> bool:
+        existing = len(self.attention_manager.req_to_blocks.get(request.request_id, ()))
+        needed = cdiv(num_tokens, self.page_size) - existing
+        return needed <= self.arena.free_pages(self.precision(request))
 
     def allocate_slots(self, request, *args, **kwargs):
         blocks = super().allocate_slots(request, *args, **kwargs)
         if blocks is not None:
-            (block_ids,) = blocks.get_block_ids()
-            self.arena.allocate(block_ids, self.precision(request))
+            self.arena.allocate(blocks.get_block_ids()[self.attention_group_id], self.precision(request))
         return blocks
 
     def free(self, request):
-        (block_ids,) = self.get_block_ids(request.request_id)
+        block_ids = self.get_block_ids(request.request_id)[self.attention_group_id]
         self.arena.free(block_ids)
         super().free(request)
 
     def downshift(self, request) -> None:
-        (block_ids,) = self.get_block_ids(request.request_id)
+        block_ids = self.get_block_ids(request.request_id)[self.attention_group_id]
         self.arena.downshift(block_ids, request.num_computed_tokens, self.page_size)
         self.downshifted_requests.add(request.request_id)
 

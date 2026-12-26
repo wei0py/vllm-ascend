@@ -1710,20 +1710,30 @@ def _can_use_unified_kv_cache(
     return True
 
 
-def _allocate_packed_kv_cache(kv_cache_config, device, kernel_block_sizes) -> dict[str, Any]:
-    (group,) = kv_cache_config.kv_cache_groups
-    if tuple(kernel_block_sizes) != (group.block_size,):
-        raise ValueError("Packed KV requires equal scheduler and kernel block sizes.")
+def _allocate_packed_kv_cache(kv_cache_config, device) -> dict[str, Any]:
+    layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
     num_units = kv_cache_config.num_blocks - 1
     descriptors = kv_cache_config.kv_cache_tensors
     backing = torch.empty(descriptors[0].size, dtype=torch.uint8, device=device)
     caches = {}
+    recurrent_offset = backing.numel()
     for descriptor in descriptors:
-        (name,) = descriptor.layers
-        spec = group.kv_cache_specs[name]
-        raw = backing.narrow(0, descriptor.offset, descriptor.layer_stride)
-        raw = raw.view(num_units, 2, spec.block_size, spec.num_kv_heads, spec.head_size + 4)
-        caches[name] = raw.unbind(1)
+        for layer_index, name in enumerate(descriptor.layers):
+            spec = layer_specs[name]
+            start = descriptor.offset + layer_index * descriptor.layer_stride
+            if isinstance(spec, MambaSpec):
+                recurrent_offset = min(recurrent_offset, start)
+                num_blocks = kv_cache_config.num_blocks
+                span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
+                raw = backing.narrow(0, start, span)
+                shapes = [(num_blocks, *shape) for shape in spec.shapes]
+                caches[name] = create_cache_component_views(raw, shapes, spec.dtypes, descriptor.block_stride)
+            else:
+                raw = backing.narrow(0, start, descriptor.layer_stride)
+                raw = raw.view(num_units, 2, spec.block_size, spec.num_kv_heads, spec.head_size + 4)
+                caches[name] = raw.unbind(1)
+    if recurrent_offset < backing.numel():
+        backing[recurrent_offset:].zero_()
     return caches
 
 
@@ -1748,7 +1758,7 @@ def allocate_kv_cache_main(
     if use_packed_kv(vllm_config):
         if get_shared_kv_cache_layers(vllm_config):
             raise ValueError("Packed KV requires dedicated cache ownership for each attention layer.")
-        return _allocate_packed_kv_cache(kv_cache_config, device, kernel_block_sizes)
+        return _allocate_packed_kv_cache(kv_cache_config, device)
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 

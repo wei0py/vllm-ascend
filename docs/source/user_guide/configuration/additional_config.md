@@ -93,7 +93,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | Key | Default | Effect |
 | --- | --- | --- |
 | `enabled` | `false` | Enable per-request attention KV formats. |
-| `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention cache group. |
+| `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention group in a dense or GDN hybrid model. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the request formats and executed attention layers for each forward. |
@@ -119,8 +119,9 @@ to new allocations. Each attention layer converts the resident data before
 writing newly allocated pages.
 
 Set `--max-model-len` explicitly. The pool must fit one max-length BF16
-request. Models with recurrent state can use fixed pages with
-`packed_pages=false`.
+request. In a GDN hybrid such as Qwen3.5, recurrent states use their native
+dtypes and logical block IDs in a disjoint region of the device backing.
+The planner includes both regions and the address table in the device budget.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
