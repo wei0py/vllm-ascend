@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
+
 from vllm.exceptions import VLLMValidationError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import KVCachePackedMetadata
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from vllm_ascend.core.mixed_kv_arena import MixedKVArena, packed_attention_group_id
+from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, MixedKVArena, packed_attention_group_id
 
 REQUEST_KEY = "kv_cache_precision"
-PRECISIONS = ("bf16", "int8", "auto")
+PRECISIONS = (*STORAGE_PRECISIONS, "auto")
 
 
 def request_precision(params) -> str:
@@ -24,9 +26,9 @@ def request_precision(params) -> str:
 class PackedKVCacheManager(KVCacheManager):
     """Charge each allocation based on the request's effective format."""
 
-    def __init__(self, kv_cache_config, *args, **kwargs):
+    def __init__(self, kv_cache_config, *args, bf16_units=2, **kwargs):
         super().__init__(kv_cache_config, *args, **kwargs)
-        self.arena = MixedKVArena(kv_cache_config.num_blocks - 1)
+        self.arena = MixedKVArena(kv_cache_config.num_blocks - 1, bf16_units)
         self.attention_group_id = packed_attention_group_id(kv_cache_config.kv_cache_groups)
         self.attention_manager = self.coordinator.single_type_managers[self.attention_group_id]
         self.page_size = self.attention_manager.block_size
@@ -74,7 +76,7 @@ class MixedKVScheduler(Scheduler):
 
         self.mixed_kv = MixedKVCacheConfig(**vllm_config.additional_config["mixed_kv_cache_config"])
         if self.mixed_kv.packed_pages:
-            self.kv_cache_manager_cls = PackedKVCacheManager
+            self.kv_cache_manager_cls = partial(PackedKVCacheManager, bf16_units=4 if self.mixed_kv.packed_int4 else 2)
         super().__init__(vllm_config, *args, **kwargs)
         self.downshifted_requests: set[str] = set()
 
@@ -180,7 +182,10 @@ def configure_mixed_kv(config, ascend_config) -> None:
     if missing := [name for name, passed in requirements.items() if not passed]:
         raise ValueError("Mixed KV configuration requires " + ", ".join(missing) + ".")
 
-    if ascend_config.mixed_kv_cache_config.packed_pages and (
+    mixed = ascend_config.mixed_kv_cache_config
+    if mixed.packed_int4 and not mixed.packed_pages:
+        raise ValueError("packed_int4 requires packed_pages.")
+    if mixed.packed_pages and (
         cache.enable_extensible_kv_cache
         or model.original_max_model_len == -1
         or config.attention_config.hisparse_config is not None
@@ -189,5 +194,6 @@ def configure_mixed_kv(config, ascend_config) -> None:
 
     additional = config.additional_config["mixed_kv_cache_config"]
     additional["enabled"] = True
-    additional["packed_pages"] = ascend_config.mixed_kv_cache_config.packed_pages
+    additional["packed_pages"] = mixed.packed_pages
+    additional["packed_int4"] = mixed.packed_int4
     scheduler.scheduler_cls = "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler"

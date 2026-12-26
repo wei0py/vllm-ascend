@@ -10,8 +10,8 @@ import torch
 from vllm_ascend.attention.mixed_kv import (
     MixedKVStep,
     forward_mixed_kv,
-    read_int8,
-    write_int8,
+    read_quantized,
+    write_quantized,
 )
 
 
@@ -22,7 +22,7 @@ def test_request_precision_rejects_invalid_values_as_client_errors():
     from vllm_ascend.core.mixed_kv_scheduler import request_precision
 
     assert request_precision(SamplingParams()) == "bf16"
-    for precision in ("bf16", "int8", "auto"):
+    for precision in ("bf16", "int8", "int4", "auto"):
         assert request_precision(SamplingParams(extra_args={"kv_cache_precision": precision})) == precision
     with pytest.raises(VLLMValidationError) as exc:
         request_precision(SamplingParams(extra_args={"kv_cache_precision": "fp4"}))
@@ -30,7 +30,8 @@ def test_request_precision_rejects_invalid_values_as_client_errors():
 
 
 @pytest.mark.parametrize("hnd", [False, True])
-def test_int8_round_trip_preserves_adjacent_bf16_rows(hnd):
+@pytest.mark.parametrize("precision,atol", [("int8", 0.04), ("int4", 0.5)])
+def test_quantized_round_trip_preserves_adjacent_bf16_rows(hnd, precision, atol):
     blocks, tokens, heads, width = 4, 4, 2, 8
     shape = (blocks, heads, tokens, width) if hnd else (blocks, tokens, heads, width)
     cache = torch.full(shape, -9, dtype=torch.bfloat16)
@@ -39,10 +40,11 @@ def test_int8_round_trip_preserves_adjacent_bf16_rows(hnd):
     pages = torch.tensor([2, 1, 2])
     offsets = torch.tensor([1, 3, 0])
     data = torch.arange(48, dtype=torch.bfloat16).reshape(3, 2, 8) / 7
+    data[0] = -data[0]
     data[1].zero_()
 
-    write_int8(cache, pages, offsets, data)
-    torch.testing.assert_close(read_int8(cache, pages, offsets), data, atol=0.04, rtol=0.01)
+    write_quantized(cache, pages, offsets, data, precision)
+    torch.testing.assert_close(read_quantized(cache, pages, offsets, precision), data, atol=atol, rtol=0.01)
     assert torch.all(cache[0] == -9)
     assert torch.all(cache[2, 2:] == -9)
 
@@ -110,7 +112,7 @@ def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():
     torch.testing.assert_close(out[0], ref[0], atol=0.02, rtol=0.02)
     torch.testing.assert_close(out[1:], ref[1:], atol=0, rtol=0)
     torch.testing.assert_close(
-        read_int8(k_cache, torch.tensor([3, 3, 1, 1]), torch.tensor([0, 1, 0, 1])),
+        read_quantized(k_cache, torch.tensor([3, 3, 1, 1]), torch.tensor([0, 1, 0, 1]), "int8"),
         keys[:4],
         atol=0.02,
         rtol=0.02,

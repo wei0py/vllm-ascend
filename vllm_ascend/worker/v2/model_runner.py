@@ -81,7 +81,7 @@ from vllm_ascend.attention.mixed_kv import MixedKVStep, active_mixed_kv_step, pr
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.core.mixed_kv_arena import packed_attention_group_id, supports_mixed_kv_attention
+from vllm_ascend.core.mixed_kv_arena import packed_attention_group_id, packed_bf16_units, supports_mixed_kv_attention
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -585,7 +585,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.ascend_config.mixed_kv_cache_config.enabled and self.ascend_config.mixed_kv_cache_config.packed_pages:
             self._packed_kv_attention_group_id = packed_attention_group_id(kv_cache_config.kv_cache_groups)
             self._packed_kv_addresses = torch.empty(
-                (kv_cache_config.num_blocks, 2), dtype=torch.long, device=self.device
+                (kv_cache_config.num_blocks, packed_bf16_units(self.vllm_config)), dtype=torch.long, device=self.device
             )
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
@@ -914,7 +914,7 @@ class NPUModelRunner(GPUModelRunner):
                     **profile_kwargs,
                 )
                 if mixed_enabled and (step := active_mixed_kv_step.get()) is not None:
-                    if (step.uses_int8 or step.packed is not None) and not step.attention_layers:
+                    if (step.uses_quantized_kv or step.packed is not None) and not step.attention_layers:
                         raise RuntimeError("The configured backend did not execute mixed KV attention.")
                     self._mixed_kv_forward_id += 1
                     if self.ascend_config.mixed_kv_cache_config.trace:
@@ -939,8 +939,18 @@ class NPUModelRunner(GPUModelRunner):
                                     "packed_total_units": (
                                         step.packed.addresses.shape[0] - 1 if step.packed is not None else None
                                     ),
+                                    "packed_bf16_units": (
+                                        step.packed.addresses.shape[1] if step.packed is not None else None
+                                    ),
+                                    "packed_block_size": (
+                                        self.kv_cache_config.kv_cache_groups[
+                                            self._packed_kv_attention_group_id
+                                        ].block_size
+                                        if self._packed_kv_attention_group_id is not None
+                                        else None
+                                    ),
                                     "packed_downshift_tokens": (
-                                        step.packed.conversions[0].numel()
+                                        step.packed.conversions[1].numel()
                                         if step.packed is not None and step.packed.conversions is not None
                                         else 0
                                     ),

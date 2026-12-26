@@ -13,15 +13,19 @@ from vllm_ascend.attention.mixed_kv import (
     forward_mixed_kv,
     prepare_packed_kv_step,
     read_packed_bf16,
-    read_packed_int8,
+    read_packed_quantized,
     write_packed_bf16,
 )
-from vllm_ascend.core.mixed_kv_arena import MixedKVArena
+from vllm_ascend.core.mixed_kv_arena import MixedKVArena, units_for_precision
 
 
 @pytest.mark.parametrize("kernel_block_size", [1, 2])
-def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kernel_block_size):
-    arena = MixedKVArena(4)
+@pytest.mark.parametrize("bf16_units,new_precision", [(2, "int8"), (2, "int4"), (4, "int4")])
+def test_downshift_releases_storage_for_another_request_in_the_same_forward(
+    kernel_block_size, bf16_units, new_precision
+):
+    arena = MixedKVArena(2 * bf16_units, bf16_units)
+    int8_units = units_for_precision("int8", bf16_units)
     arena.allocate([1, 2], "bf16")
     original = arena.take_updates().pages
     assert arena.free_pages("int8") == 0
@@ -29,12 +33,13 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kerne
     arena.downshift([1], resident_tokens=1, block_size=2)
     assert arena.free_pages("int8") == 1
     assert arena.free_pages("bf16") == 0
-    arena.allocate([3], "int8")
+    assert arena.free_pages("int4") == int8_units
+    arena.allocate([3], new_precision)
     updates = arena.take_updates()
-    assert updates.pages[3][0] == original[1][1]
-    assert arena.used_units == 4
+    assert updates.pages[3][0] in original[1][int8_units:]
+    assert arena.used_units == arena.num_units - int8_units + 1
 
-    addresses = torch.full((5, 2), -1, dtype=torch.long)
+    addresses = torch.full((arena.num_units + 1, bf16_units), -1, dtype=torch.long)
     addresses[1:3] = torch.tensor([original[1], original[2]])
     packed = prepare_packed_kv_step(
         addresses,
@@ -49,17 +54,17 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kerne
     generator = torch.Generator().manual_seed(31)
     keys, values = torch.randn(2, 5, 1, 8, generator=generator, dtype=torch.bfloat16)
     query = torch.randn(3, 1, 8, generator=generator, dtype=torch.bfloat16)
-    old_base, old_extra = torch.tensor([original[1], original[2]]).unbind(-1)
+    old_units = torch.tensor([original[1], original[2]])
     offset = torch.zeros(2, dtype=torch.long)
     # Interleaved component planes match the strided NPU backing.
-    cache_k, cache_v = torch.zeros(4, 2, 2, 1, 12, dtype=torch.uint8).unbind(1)
+    cache_k, cache_v = torch.zeros(arena.num_units, 2, 2, 1, 16 // bf16_units + 4, dtype=torch.uint8).unbind(1)
     for cache, data in ((cache_k, keys), (cache_v, values)):
-        write_packed_bf16(cache, old_base, old_extra, offset, data[[0, 2]])
-        assert torch.equal(read_packed_bf16(cache, old_base, old_extra, offset), data[[0, 2]])
+        write_packed_bf16(cache, old_units, offset, data[[0, 2]])
+        assert torch.equal(read_packed_bf16(cache, old_units, offset), data[[0, 2]])
 
     step = MixedKVStep(
         ("downshift", "high", "new-low"),
-        {"downshift": ("int8", False), "high": ("bf16", False), "new-low": ("int8", False)},
+        {"downshift": ("int8", False), "high": ("bf16", False), "new-low": (new_precision, False)},
         packed=packed,
         executed_formats={},
     )
@@ -88,16 +93,17 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kerne
         actual_seq_lengths_kv=[2, 4, 5],
         scale=impl.scale,
     )
-    torch.testing.assert_close(result[[0, 2]], ref[[0, 2]], atol=0.025, rtol=0.025)
+    torch.testing.assert_close(result[0], ref[0], atol=0.025, rtol=0.025)
     torch.testing.assert_close(result[1], ref[1], atol=0, rtol=0)
+    torch.testing.assert_close(result[2], ref[2], atol=0.24 if new_precision == "int4" else 0.025, rtol=0.025)
     torch.testing.assert_close(
-        read_packed_int8(cache_v, torch.tensor([addresses[1, 0], addresses[3, 0]]), offset),
-        values[[0, 4]],
+        read_packed_quantized(cache_v, addresses[1:2, :int8_units], offset[:1], "int8", 8),
+        values[0:1],
         atol=0.01,
         rtol=0.02,
     )
     assert step.attention_layers == 1
-    assert step.executed_formats == {"bf16": 1, "int8": 1}
+    assert step.executed_formats == dict.fromkeys(("bf16", "int8", new_precision), 1)
     assert step.converted_layers == 1
 
 
@@ -126,7 +132,8 @@ def test_insufficient_capacity_does_not_mutate_the_arena():
     assert arena.used_units == 3
 
 
-def test_vllm_admission_can_use_a_reclaimed_packed_unit():
+@pytest.mark.parametrize("bf16_units,low_precision", [(2, "int8"), (4, "int4")])
+def test_vllm_admission_can_use_a_reclaimed_packed_unit(bf16_units, low_precision):
     from vllm import SamplingParams
     from vllm.v1.core.sched.output import KVCachePackedMetadata, SchedulerOutput
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -138,9 +145,10 @@ def test_vllm_admission_can_use_a_reclaimed_packed_unit():
 
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
-    config = KVCacheConfig(num_blocks=5, kv_cache_tensors=[], kv_cache_groups=[group])
+    num_units = 2 * bf16_units
+    config = KVCacheConfig(num_blocks=num_units + 1, kv_cache_tensors=[], kv_cache_groups=[group])
     manager = PackedKVCacheManager(
-        config, max_model_len=8, scheduler_block_size=4, hash_block_size=4, enable_caching=False
+        config, max_model_len=8, scheduler_block_size=4, hash_block_size=4, enable_caching=False, bf16_units=bf16_units
     )
 
     def request(name, precision):
@@ -149,10 +157,10 @@ def test_vllm_admission_can_use_a_reclaimed_packed_unit():
 
     auto = request("a", "auto")
     high = request("b", "bf16")
-    low = request("c", "int8")
+    low = request("c", low_precision)
     assert manager.allocate_slots(auto, 4) is not None
     assert manager.allocate_slots(high, 4) is not None
-    assert manager.block_pool.get_num_free_blocks() == 2
+    assert manager.block_pool.get_num_free_blocks() == num_units - 2
     assert manager.allocate_slots(low, 4, full_sequence_must_fit=True) is None
 
     first = manager.arena.take_updates()
@@ -162,7 +170,7 @@ def test_vllm_admission_can_use_a_reclaimed_packed_unit():
     second = manager.arena.take_updates()
     auto_page = manager.get_block_ids("a")[0][0]
     low_page = manager.get_block_ids("c")[0][0]
-    assert second.pages[low_page][0] == first.pages[auto_page][1]
+    assert second.pages[low_page][0] in first.pages[auto_page][bf16_units // 2 :]
 
     output = SchedulerOutput.make_empty()
     payload = KVCachePackedMetadata(second.pages, second.downshifts, manager.arena.used_units, manager.arena.used_pages)
@@ -174,7 +182,7 @@ def test_vllm_admission_can_use_a_reclaimed_packed_unit():
     for req in (auto, high, low):
         manager.free(req)
     assert manager.arena.used_units == 0
-    assert manager.block_pool.get_num_free_blocks() == 4
+    assert manager.block_pool.get_num_free_blocks() == num_units
 
 
 @pytest.mark.parametrize("attention_first", [True, False])

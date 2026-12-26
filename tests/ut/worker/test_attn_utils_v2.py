@@ -88,11 +88,13 @@ class SparseAttentionBackend(AscendAttentionBackend):
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
-def test_packed_attention_reuse_preserves_native_gdn_state(layout):
-    from vllm_ascend.attention.mixed_kv import read_packed_bf16, write_packed_bf16, write_packed_int8
+@pytest.mark.parametrize("bf16_units", [2, 4])
+def test_packed_attention_reuse_preserves_native_gdn_state(layout, bf16_units):
+    from vllm_ascend.attention.mixed_kv import read_packed_bf16, write_packed_bf16, write_packed_quantized
     from vllm_ascend.core.mixed_kv_arena import MixedKVArena, packed_page_bytes
 
     conf = SimpleNamespace(
+        additional_config={"mixed_kv_cache_config": {"packed_int4": bf16_units == 4}},
         attention_config=AttentionConfig(),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout, prefix_cache_retention_interval=None),
     )
@@ -106,10 +108,12 @@ def test_packed_attention_reuse_preserves_native_gdn_state(layout):
     gdn_group = KVCacheGroup.from_layers({name: MambaManager.layer_config(gdn_spec) for name in ("gdn.0", "gdn.1")})
     attn_group = KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(attn_spec)})
     groups = [gdn_group, attn_group]
-    config = _packed_kv_config(conf, groups, num_blocks=4)
-    caches = attn_utils._allocate_packed_kv_cache(config, torch.device("cpu"))
+    num_blocks = bf16_units + 2
+    config = _packed_kv_config(conf, groups, num_blocks=num_blocks)
+    caches = attn_utils._allocate_packed_kv_cache(config, torch.device("cpu"), bf16_units)
     assert (
-        caches["attn"][0].untyped_storage().nbytes() == 3 * packed_page_bytes(attn_spec) + 8 * gdn_spec.page_size_bytes
+        caches["attn"][0].untyped_storage().nbytes()
+        == (num_blocks - 1) * packed_page_bytes(attn_spec, bf16_units) + 2 * num_blocks * gdn_spec.page_size_bytes
     )
     for number, name in enumerate(gdn_group.layer_names, start=1):
         conv, state = caches[name]
@@ -118,19 +122,22 @@ def test_packed_attention_reuse_preserves_native_gdn_state(layout):
         conv[-1].fill_(number)
         state[-1].fill_(number + 10)
 
-    arena = MixedKVArena(3)
+    arena = MixedKVArena(num_blocks - 1, bf16_units)
     arena.allocate([1], "bf16")
-    (base, refinement) = arena.take_updates().pages[1]
-    indices = torch.tensor([base]), torch.tensor([refinement]), torch.tensor([0])
+    old_units = arena.take_updates().pages[1]
+    source = torch.tensor([old_units])
+    offsets = torch.tensor([0])
     data = torch.arange(8, dtype=torch.bfloat16).view(1, 1, 8)
     for cache in caches["attn"]:
-        write_packed_bf16(cache, *indices, data)
+        write_packed_bf16(cache, source, offsets, data)
     arena.downshift([1], resident_tokens=1, block_size=4)
-    arena.allocate([2], "int8")
-    assert arena.take_updates().pages[2] == (refinement, -1)
+    arena.allocate([2], "int4")
+    placements = arena.take_updates().pages
+    assert placements[2][0] in old_units[bf16_units // 2 :]
     for cache in caches["attn"]:
-        write_packed_int8(cache, indices[0], indices[2], read_packed_bf16(cache, *indices))
-        write_packed_int8(cache, indices[1], indices[2], data + 1)
+        resident = read_packed_bf16(cache, source, offsets)
+        write_packed_quantized(cache, torch.tensor([placements[1]]), offsets, resident, "int8")
+        write_packed_quantized(cache, torch.tensor([placements[2]]), offsets, data + 1, "int4")
     for number, name in enumerate(gdn_group.layer_names, start=1):
         conv, state = caches[name]
         assert torch.all(conv[-1] == number)

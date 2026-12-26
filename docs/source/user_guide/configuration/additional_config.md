@@ -94,6 +94,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | --- | --- | --- |
 | `enabled` | `false` | Enable per-request attention KV formats. |
 | `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention group in a dense or GDN hybrid model. |
+| `packed_int4` | `false` | Split the packed pool into smaller units so BF16, INT8 and INT4 pages use four, two and one unit respectively. Requires `packed_pages`. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |
@@ -105,17 +106,20 @@ vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \
 ```
 
 Send `{"vllm_xargs":{"kv_cache_precision":"int8"}}` in a Chat Completions request.
-The choices are `bf16` (default), `int8`, and `auto`. For the offline engine,
+The choices are `bf16` (default), `int8`, `int4`, and `auto`. For the offline engine,
 set the same key in `SamplingParams(extra_args=...)`. An `auto` request
 starts with BF16 and can switch to INT8 once at a scheduler boundary.
 The API returns HTTP 400 for an invalid precision value.
-INT8 pages use symmetric per-token/head scales. Mixed steps dequantize
-the referenced KV into temporary tensors for FIA.
+INT8 and INT4 pages use symmetric FP32 scales per token and head. INT4 packs
+two signed values into one byte. Mixed steps gather and dequantize the referenced
+KV into temporary BF16 tensors for FIA.
 
-With `packed_pages=true`, BF16 pages store two byte planes in two storage
-units. INT8 pages use one unit with an FP32 scale per token and head.
+With `packed_pages=true`, BF16 uses two units, and INT8 and INT4 each use one
+unit. Enable `packed_int4` for four, two and one unit respectively. That
+layout requires a head size divisible by eight. Fixed pages store the
+requested precision in slots reserved at BF16 size.
 The scheduler admits each request against its format's physical cost.
-When an eligible resident request downshifts, its second units are available
+When an eligible resident request downshifts to INT8, its released units are available
 to new allocations. Each attention layer converts the resident data before
 writing newly allocated pages.
 

@@ -1485,7 +1485,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if attn_metadata is None:
             return output.fill_(0)
         step = active_mixed_kv_step.get() if self.mixed_kv_enabled else None
-        if step is not None and (step.uses_int8 or step.packed is not None):
+        if step is not None and (step.uses_quantized_kv or step.packed is not None):
             if (
                 self.attn_type != AttentionType.DECODER
                 or self.kv_sharing_target_layer_name is not None

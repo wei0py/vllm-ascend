@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Request-scoped BF16 and INT8 pages for eager dense attention."""
+"""Request-scoped BF16, INT8 and INT4 pages for eager dense attention."""
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -10,6 +10,8 @@ from itertools import accumulate
 
 import torch
 
+from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, units_for_precision
+
 
 @dataclass
 class FormatBatch:
@@ -17,6 +19,8 @@ class FormatBatch:
     query_rows: torch.Tensor
     read_pages: torch.Tensor
     read_offsets: torch.Tensor
+    write_pages: torch.Tensor
+    write_offsets: torch.Tensor
     convert_rows: torch.Tensor
     query_ends: list[int]
     kv_ends: list[int]
@@ -26,7 +30,7 @@ class FormatBatch:
 class PackedKVStep:
     addresses: torch.Tensor
     # Physical source planes and token offsets, before any new cache writes.
-    conversions: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    conversions: tuple[torch.Tensor, torch.Tensor] | None
     used_units: int
     used_pages: int
     kernel_block_size: int | None = None
@@ -44,63 +48,79 @@ class MixedKVStep:
     converted_layers: int = 0
 
     @cached_property
-    def uses_int8(self) -> bool:
-        return any(precision == "int8" for precision, _ in self.formats.values())
+    def uses_quantized_kv(self) -> bool:
+        return any(precision != "bf16" for precision, _ in self.formats.values())
 
 
 active_mixed_kv_step: ContextVar[MixedKVStep | None] = ContextVar("active_mixed_kv_step", default=None)
 
 
-def _page_views(cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Alias each BF16 token row as [INT8 data | FP32 scale | padding]."""
+def _page_views(cache: torch.Tensor, precision: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Alias each BF16 token row as [quantized data | padding | FP32 scale]."""
     width = cache.shape[-1]
     if cache.dtype != torch.bfloat16 or width < 4 or width % 4:
         raise ValueError("Mixed KV requires BF16 cache rows and a head size aligned to four.")
     raw = cache.view(torch.uint8)
-    values = raw[..., :width].view(torch.int8)
+    values = raw[..., : width // (2 if precision == "int4" else 1)].view(torch.int8)
     scales = raw[..., width : width + 4].view(torch.float32)
     return values, scales
 
 
-def _quantize_int8(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize(data: torch.Tensor, precision: str) -> tuple[torch.Tensor, torch.Tensor]:
+    limit = 7 if precision == "int4" else 127
     data = data.float()
-    scale = (data.abs().amax(dim=-1, keepdim=True) / 127).clamp_min(torch.finfo(torch.float32).tiny)
-    return (data / scale).round().clamp(-127, 127).to(torch.int8), scale
+    scale = (data.abs().amax(dim=-1, keepdim=True) / limit).clamp_min(torch.finfo(torch.float32).tiny)
+    quantized = (data / scale).round().clamp(-limit, limit)
+    if precision == "int4":
+        values = quantized.int()
+        quantized = (values[..., 0::2] & 15) + values[..., 1::2] * 16
+    return quantized.to(torch.int8), scale
 
 
-def write_int8(cache: torch.Tensor, pages: torch.Tensor, offsets: torch.Tensor, data: torch.Tensor) -> None:
-    values, scales = _page_views(cache)
-    quantized, scale = _quantize_int8(data)
+def _dequantize(values: torch.Tensor, scales: torch.Tensor, precision: str) -> torch.Tensor:
+    if precision == "int4":
+        packed = values.int()
+        low = packed & 15
+        low = torch.where(low > 7, low - 16, low)
+        values = torch.stack((low, packed >> 4), dim=-1).flatten(-2)
+    return (values.float() * scales).to(torch.bfloat16)
+
+
+def write_quantized(cache, pages, offsets, data, precision):
+    values, scales = _page_views(cache, precision)
+    quantized, scale = _quantize(data, precision)
     values[pages, offsets] = quantized
     scales[pages, offsets] = scale
 
 
-def read_int8(cache: torch.Tensor, pages: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-    values, scales = _page_views(cache)
-    return (values[pages, offsets].float() * scales[pages, offsets]).to(cache.dtype)
+def read_quantized(cache, pages, offsets, precision):
+    values, scales = _page_views(cache, precision)
+    return _dequantize(values[pages, offsets], scales[pages, offsets], precision)
 
 
-def _indices(values: list[int] | list[tuple[int, int]], like: torch.Tensor) -> torch.Tensor:
+def _indices(values: list[int] | list[tuple[int, ...]], like: torch.Tensor) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.long, device="cpu").to(like.device, non_blocking=True)
 
 
 def prepare_packed_kv_step(addresses: torch.Tensor, metadata, kernel_block_size: int | None = None) -> PackedKVStep:
     if metadata.page_updates:
         logical_ids = _indices(list(metadata.page_updates), addresses)
-        placements = _indices(list(metadata.page_updates.values()), addresses)
+        width = addresses.shape[1]
+        placements = _indices(
+            [units + (-1,) * (width - len(units)) for units in metadata.page_updates.values()], addresses
+        )
         addresses.index_copy_(0, logical_ids, placements)
     conversions = None
     if metadata.downshifts:
-        base, extra, lengths = zip(*metadata.downshifts, strict=True)
+        units, lengths = zip(*metadata.downshifts, strict=True)
         total = sum(lengths)
         runs = _indices(list(lengths), addresses)
-        base_units = torch.repeat_interleave(_indices(list(base), addresses), runs, output_size=total)
-        extra_units = torch.repeat_interleave(_indices(list(extra), addresses), runs, output_size=total)
+        source = torch.repeat_interleave(_indices(list(units), addresses), runs, dim=0, output_size=total)
         starts = _indices([0, *accumulate(lengths[:-1])], addresses)
         offsets = torch.arange(total, device=addresses.device) - torch.repeat_interleave(
             starts, runs, output_size=total
         )
-        conversions = (base_units, extra_units, offsets)
+        conversions = (source, offsets)
     return PackedKVStep(addresses, conversions, metadata.used_units, metadata.used_pages, kernel_block_size)
 
 
@@ -108,46 +128,49 @@ def _packed_views(cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return cache[..., :-4], cache[..., -4:].view(torch.float32)
 
 
-def read_packed_bf16(cache, base, extra, offsets):
-    payload, _ = _packed_views(cache)
-    planes = torch.stack((payload[base, offsets], payload[extra, offsets]), dim=-1)
-    return planes.view(torch.bfloat16).squeeze(-1)
+def _read_packed_bytes(payload, units, offsets):
+    chunks = [payload[unit, offsets] for unit in units.unbind(-1)]
+    return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-1)
 
 
-def write_packed_bf16(cache, base, extra, offsets, data):
-    payload, _ = _packed_views(cache)
-    planes = data.contiguous().view(torch.uint8).reshape(*data.shape, 2)
-    payload[base, offsets] = planes[..., 0].contiguous()
-    payload[extra, offsets] = planes[..., 1].contiguous()
+def _write_packed_bytes(payload, units, offsets, data):
+    chunks = data.split(payload.shape[-1], dim=-1)
+    for unit, chunk in zip(units.unbind(-1), chunks, strict=True):
+        payload[..., : chunk.shape[-1]][unit, offsets] = chunk.contiguous()
 
 
-def read_packed_int8(cache, base, offsets):
+def read_packed_bf16(cache, units, offsets):
+    return _read_packed_bytes(cache[..., :-4], units, offsets).view(torch.bfloat16)
+
+
+def write_packed_bf16(cache, units, offsets, data):
+    _write_packed_bytes(cache[..., :-4], units, offsets, data.contiguous().view(torch.uint8))
+
+
+def read_packed_quantized(cache, units, offsets, precision, head_size):
     values, scales = _packed_views(cache)
-    return (values.view(torch.int8)[base, offsets].float() * scales[base, offsets]).to(torch.bfloat16)
+    width = head_size // (2 if precision == "int4" else 1)
+    packed = _read_packed_bytes(values[..., :width], units, offsets).view(torch.int8)
+    return _dequantize(packed, scales[units[:, 0], offsets], precision)
 
 
-def write_packed_int8(cache, base, offsets, data):
+def write_packed_quantized(cache, units, offsets, data, precision):
     values, scales = _packed_views(cache)
-    quantized, scale = _quantize_int8(data)
-    values.view(torch.int8)[base, offsets] = quantized
-    scales[base, offsets] = scale
+    quantized, scale = _quantize(data, precision)
+    _write_packed_bytes(values, units, offsets, quantized.view(torch.uint8))
+    scales[units[:, 0], offsets] = scale
 
 
-def _run_packed_format(query, key, value, caches, slots, plan: FormatBatch, block_size: int, step: PackedKVStep):
-    token_slots = slots.index_select(0, plan.query_rows).long()
-    write_base, write_extra = step.addresses.index_select(0, token_slots // block_size).unbind(-1)
-    read_base, read_extra = step.addresses.index_select(0, plan.read_pages).unbind(-1)
-    write_offsets = token_slots % block_size
-
+def _run_packed_format(query, key, value, caches, plan: FormatBatch):
     kv = []
     for cache, activation in zip(caches, (key, value), strict=True):
         data = activation.index_select(0, plan.query_rows)
         if plan.precision == "bf16":
-            write_packed_bf16(cache, write_base, write_extra, write_offsets, data)
-            kv.append(read_packed_bf16(cache, read_base, read_extra, plan.read_offsets))
+            write_packed_bf16(cache, plan.write_pages, plan.write_offsets, data)
+            kv.append(read_packed_bf16(cache, plan.read_pages, plan.read_offsets))
         else:
-            write_packed_int8(cache, write_base, write_offsets, data)
-            kv.append(read_packed_int8(cache, read_base, plan.read_offsets))
+            write_packed_quantized(cache, plan.write_pages, plan.write_offsets, data, plan.precision)
+            kv.append(read_packed_quantized(cache, plan.read_pages, plan.read_offsets, plan.precision, data.shape[-1]))
     return query.index_select(0, plan.query_rows), *kv
 
 
@@ -162,7 +185,7 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
     kernel_blocks_per_page = block_size // kernel_size
     query_starts = [0, *query_ends[:-1]]
     plans = []
-    for precision in ("bf16", "int8"):
+    for precision in STORAGE_PRECISIONS:
         request_rows = []
         query_rows = []
         conversions = []
@@ -200,12 +223,22 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
         if kernel_blocks_per_page > 1:
             offsets = pages % kernel_blocks_per_page * kernel_size + offsets
             pages = pages // kernel_blocks_per_page
+        rows = _indices(query_rows, table)
+        slots = metadata.slot_mapping.index_select(0, rows).long()
+        write_pages = slots // block_size
+        if step.packed is not None:
+            addresses = step.packed.addresses
+            width = units_for_precision(precision, addresses.shape[1])
+            pages = addresses.index_select(0, pages)[:, :width]
+            write_pages = addresses.index_select(0, write_pages)[:, :width]
         plans.append(
             FormatBatch(
                 precision,
-                _indices(query_rows, table),
+                rows,
                 pages,
                 offsets,
+                write_pages,
+                slots % block_size,
                 _indices(conversions, table),
                 list(accumulate(query_lens)),
                 kv_ends,
@@ -214,9 +247,8 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
     return plans
 
 
-def _run_format(query, key, value, caches, slots, plan: FormatBatch, block_size: int):
-    token_slots = slots.index_select(0, plan.query_rows).long()
-    write_pages, write_offsets = token_slots // block_size, token_slots % block_size
+def _run_format(query, key, value, caches, plan: FormatBatch):
+    write_pages, write_offsets = plan.write_pages, plan.write_offsets
     new_keys = key.index_select(0, plan.query_rows)
     new_values = value.index_select(0, plan.query_rows)
     key_cache, value_cache = caches
@@ -230,11 +262,11 @@ def _run_format(query, key, value, caches, slots, plan: FormatBatch, block_size:
             old_pages = plan.read_pages.index_select(0, plan.convert_rows)
             old_offsets = plan.read_offsets.index_select(0, plan.convert_rows)
             for cache in caches:
-                write_int8(cache, old_pages, old_offsets, cache[old_pages, old_offsets])
-        write_int8(key_cache, write_pages, write_offsets, new_keys)
-        write_int8(value_cache, write_pages, write_offsets, new_values)
-        keys = read_int8(key_cache, plan.read_pages, plan.read_offsets)
-        values = read_int8(value_cache, plan.read_pages, plan.read_offsets)
+                write_quantized(cache, old_pages, old_offsets, cache[old_pages, old_offsets], plan.precision)
+        write_quantized(key_cache, write_pages, write_offsets, new_keys, plan.precision)
+        write_quantized(value_cache, write_pages, write_offsets, new_values, plan.precision)
+        keys = read_quantized(key_cache, plan.read_pages, plan.read_offsets, plan.precision)
+        values = read_quantized(value_cache, plan.read_pages, plan.read_offsets, plan.precision)
     return query.index_select(0, plan.query_rows), keys, values
 
 
@@ -254,16 +286,17 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         step.plans[plan_key] = _make_plan(step, metadata, block_size)
     packed_conversions = step.packed.conversions if step.packed is not None else None
     if packed_conversions is not None:
-        base, extra, offsets = packed_conversions
+        units, offsets = packed_conversions
+        target = units[:, : units_for_precision("int8", units.shape[1])]
         for cache in caches:
-            write_packed_int8(cache, base, offsets, read_packed_bf16(cache, base, extra, offsets))
+            write_packed_quantized(cache, target, offsets, read_packed_bf16(cache, units, offsets), "int8")
     converted = packed_conversions is not None
     for plan in step.plans[plan_key]:
-        args = (query, key, value, caches, metadata.slot_mapping, plan, block_size)
+        args = (query, key, value, caches, plan)
         if step.packed is None:
             q, k, v = _run_format(*args)
         else:
-            q, k, v = _run_packed_format(*args, step.packed)
+            q, k, v = _run_packed_format(*args)
         decode = plan.query_ends[-1] == len(plan.query_ends)
         result, _ = torch_npu.npu_fused_infer_attention_score(
             query=q,

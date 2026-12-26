@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a single Ascend worker executes BF16 and INT8 KV in one decode forward."""
+"""Verify mixed BF16, INT8 and optional INT4 KV in one Ascend decode forward."""
 
 import argparse
 import json
@@ -12,11 +12,24 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 TRACE_PREFIX = "mixed_kv_forward "
+CAPACITY_BF16_PAGES = 16
+
+
+def prompt_sizes(mode, packed, check_capacity, block_size):
+    if check_capacity:
+        if mode == "int4":
+            return (("bf16", 7 * block_size + 16), ("int8", 5 * block_size + 16), ("int4", 4 * block_size + 16))
+        return ((mode, 8 * block_size + 36), ("bf16", 8 * block_size + 16))
+    if mode == "int4":
+        return (("bf16", 288), ("int8", 352), ("int4", 416))
+    return ((mode, 1190), ("bf16", 1100)) if packed else (("bf16", 288), (mode, 416))
 
 
 def probe(args):
     from vllm import LLM, SamplingParams
 
+    bf16_units = 4 if args.packed_int4 else 2
+    capacity_units = CAPACITY_BF16_PAGES * bf16_units
     llm = LLM(
         model=args.model,
         dtype="bfloat16",
@@ -25,11 +38,11 @@ def probe(args):
         async_scheduling=False,
         enable_prefix_caching=False,
         tensor_parallel_size=1,
-        max_model_len=2048,
+        max_model_len=CAPACITY_BF16_PAGES * args.capacity_block_size if args.check_capacity else 2048,
         block_size=128,
-        num_gpu_blocks_override=33 if args.check_capacity else None,
+        num_gpu_blocks_override=capacity_units + 1 if args.check_capacity else None,
         max_num_seqs=4,
-        max_num_batched_tokens=512,
+        max_num_batched_tokens=2048 if args.check_capacity else 512,
         enable_chunked_prefill=True,
         gpu_memory_utilization=args.memory_utilization,
         additional_config={
@@ -37,6 +50,7 @@ def probe(args):
                 "enabled": True,
                 "trace": True,
                 "packed_pages": args.packed,
+                "packed_int4": args.packed_int4,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
             }
@@ -44,8 +58,7 @@ def probe(args):
     )
     tokenizer = llm.get_tokenizer()
     seed_tokens = tokenizer.encode("Read the records and return the final status. ", add_special_tokens=False)
-    # Admit auto first so it has a BF16 prefix to downshift before the other request arrives at admission.
-    requests = ((args.mode, 1190), ("bf16", 1100)) if args.packed else (("bf16", 288), (args.mode, 416))
+    requests = prompt_sizes(args.mode, args.packed, args.check_capacity, args.capacity_block_size)
     prompts = [{"prompt_token_ids": (seed_tokens * count)[:count]} for _, count in requests]
     params = [
         SamplingParams(
@@ -58,9 +71,9 @@ def probe(args):
         for precision, _ in requests
     ]
     result = llm.generate(prompts, params, use_tqdm=False)
-    assert len(result) == 2
+    assert len(result) == len(requests)
     assert all(len(request.outputs[0].token_ids) == 16 for request in result)
-    print("Both requests generated 16 tokens.")
+    print(f"All {len(requests)} requests generated 16 tokens.")
 
 
 def probe_server(base_url, model, mode):
@@ -92,7 +105,7 @@ def probe_server(base_url, model, mode):
     else:
         raise SystemExit("The server accepted an invalid KV precision")
 
-    precisions = ("bf16", mode)
+    precisions = ("bf16", "int8", "int4") if mode == "int4" else ("bf16", mode)
     response_formats = {}
     with ThreadPoolExecutor(max_workers=len(precisions)) as pool:
         for precision, response in zip(precisions, pool.map(generate, precisions), strict=True):
@@ -103,7 +116,7 @@ def probe_server(base_url, model, mode):
             response_formats[response_id] = precision
             print(f"{response_id}: {precision} request generated 16 tokens")
     if len(response_formats) != len(precisions):
-        raise SystemExit("The server reused a response ID across the two requests")
+        raise SystemExit("The server reused a response ID across requests")
     return response_formats
 
 
@@ -117,11 +130,16 @@ def response_id_for_trace(request_id, response_formats):
     return None
 
 
-def verify(log_path, mode, packed=False, check_capacity=False, response_formats=None):
+def verify(
+    log_path, mode, packed=False, check_capacity=False, response_formats=None, *, packed_int4=False, block_size=128
+):
+    """Check observed formats, conversion and bounded storage for each decode step."""
     mixed_steps = []
     conversions = []
     capacity_steps = []
     previous_bf16 = set()
+    required_decode_formats = {"bf16", "int8", "int4"} if mode == "int4" else {"bf16", "int8"}
+    bf16_units = 4 if packed_int4 else 2
     with Path(log_path).open(errors="replace") as stream:
         for line in stream:
             _, marker, payload = line.partition(TRACE_PREFIX)
@@ -154,8 +172,13 @@ def verify(log_path, mode, packed=False, check_capacity=False, response_formats=
                 continue
             if packed and record.get("packed_total_units") is None:
                 raise SystemExit(f"The worker did not report a packed KV arena in {log_path}")
-            if check_capacity and record.get("packed_total_units") != 32:
-                raise SystemExit(f"The capacity probe requires a 32-unit packed KV arena in {log_path}")
+            if packed and record.get("packed_bf16_units", 2) != bf16_units:
+                raise SystemExit(f"Unexpected packed BF16 page width in {log_path}")
+            if check_capacity and (
+                record.get("packed_total_units") != CAPACITY_BF16_PAGES * bf16_units
+                or record.get("packed_block_size") != block_size
+            ):
+                raise SystemExit(f"Capacity test expects {CAPACITY_BF16_PAGES} BF16 pages of {block_size} tokens")
             forward_id = str(record["id"])
             expected = record.get("expected_attention_layers", 0)
             executed = record.get("executed_formats")
@@ -169,7 +192,7 @@ def verify(log_path, mode, packed=False, check_capacity=False, response_formats=
             if planned_conversion:
                 conversions.append(forward_id)
             decode_formats = {formats[request_id][0] for request_id in decode_ids}
-            if decode_formats == {"bf16", "int8"} and (
+            if decode_formats == required_decode_formats and (
                 mode != "auto"
                 or any(request_id in previous_bf16 and formats[request_id][0] == "int8" for request_id in decode_ids)
             ):
@@ -177,10 +200,10 @@ def verify(log_path, mode, packed=False, check_capacity=False, response_formats=
                 if packed:
                     used = record["packed_used_units"]
                     total = record["packed_total_units"]
-                    if used <= total < 2 * record["packed_used_pages"]:
+                    if used <= total < bf16_units * record["packed_used_pages"]:
                         capacity_steps.append(forward_id)
     if not mixed_steps:
-        raise SystemExit(f"No same-forward BF16/INT8 decode verified in {log_path}")
+        raise SystemExit(f"No same-forward {'/'.join(sorted(required_decode_formats))} decode verified in {log_path}")
     if mode == "auto" and not conversions:
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
     if check_capacity and not capacity_steps:
@@ -197,18 +220,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--base-url", help="Probe a running OpenAI server and read its worker --log")
-    parser.add_argument("--mode", choices=("int8", "auto"), default="int8")
+    parser.add_argument("--mode", choices=("int8", "int4", "auto"), default="int8")
     parser.add_argument("--memory-utilization", type=float, default=0.5)
     parser.add_argument("--packed", action="store_true", help="Use the packed attention cache")
+    parser.add_argument("--packed-int4", action="store_true", help="Use four physical units per BF16 page")
     parser.add_argument(
-        "--check-capacity", action="store_true", help="Require mixed decode beyond the 32-unit arena's BF16 capacity"
+        "--check-capacity", action="store_true", help="Require mixed decode beyond a 16-page BF16 budget"
     )
+    parser.add_argument("--capacity-block-size", type=int, default=128, help="Effective attention page size in tokens")
     parser.add_argument("--log", required=True, type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.check_capacity and not args.packed:
         parser.error("--check-capacity requires --packed")
+    if args.packed_int4 and not args.packed:
+        parser.error("--packed-int4 requires --packed")
+    if args.capacity_block_size < 128 or args.capacity_block_size % 128:
+        parser.error("--capacity-block-size must be a positive multiple of 128")
     if args.base_url:
+        if args.check_capacity:
+            parser.error("Run the capacity probe offline with a controlled token length and cache budget")
         if not args.log.is_file():
             parser.error("--base-url requires an existing server log at --log")
         try:
@@ -218,7 +249,7 @@ def main():
             raise SystemExit(f"Chat completions returned HTTP {error.code}: {detail}") from error
         except URLError as error:
             raise SystemExit(f"Could not reach the OpenAI server: {error.reason}") from error
-        verify(args.log, args.mode, args.packed, args.check_capacity, response_formats)
+        verify(args.log, args.mode, args.packed, response_formats=response_formats, packed_int4=args.packed_int4)
         return
     if args.worker:
         probe(args)
@@ -232,7 +263,14 @@ def main():
         )
     if result.returncode:
         raise SystemExit(f"Ascend worker failed with status {result.returncode}. See {args.log}")
-    verify(args.log, args.mode, args.packed, args.check_capacity)
+    verify(
+        args.log,
+        args.mode,
+        args.packed,
+        args.check_capacity,
+        packed_int4=args.packed_int4,
+        block_size=args.capacity_block_size,
+    )
 
 
 if __name__ == "__main__":

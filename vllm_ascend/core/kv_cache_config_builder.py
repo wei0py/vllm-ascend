@@ -50,7 +50,12 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     may_override_num_blocks,
 )
-from vllm_ascend.core.mixed_kv_arena import packed_attention_group_id, packed_page_bytes, use_packed_kv
+from vllm_ascend.core.mixed_kv_arena import (
+    packed_attention_group_id,
+    packed_bf16_units,
+    packed_page_bytes,
+    use_packed_kv,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
@@ -232,15 +237,16 @@ def _packed_kv_config(vllm_config, groups, num_blocks: int) -> KVCacheConfig:
     specs = groups[attention_id].kv_cache_specs
     recurrent = [group for i, group in enumerate(groups) if i != attention_id]
     native = _upstream_get_kv_cache_config_from_groups(vllm_config, recurrent, num_blocks)
+    bf16_units = packed_bf16_units(vllm_config)
     num_units = num_blocks - 1  # Logical block zero remains vLLM's null block.
-    if num_units < 2:
+    if num_units < bf16_units:
         raise ValueError("Insufficient budget for a packed BF16 KV page.")
-    attention_bytes = num_units * sum(packed_page_bytes(spec) for spec in specs.values())
+    attention_bytes = num_units * sum(packed_page_bytes(spec, bf16_units) for spec in specs.values())
     total_bytes = attention_bytes + (native.kv_cache_tensors[0].size if native.kv_cache_tensors else 0)
     tensors = []
     offset = 0
     for name, spec in specs.items():
-        stride = packed_page_bytes(spec)
+        stride = packed_page_bytes(spec, bf16_units)
         layer_size = num_units * stride
         tensors.append(
             KVCacheTensor(size=total_bytes, layers=[name], layer_stride=layer_size, block_stride=stride, offset=offset)
@@ -408,8 +414,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             attention = kv_cache_groups[attention_id]
             recurrent = [group for i, group in enumerate(kv_cache_groups) if i != attention_id]
             recurrent_bytes = _upstream_pool_bytes_per_block(vllm_config, recurrent) if recurrent else 0
-            # Include two int64 storage-unit indices per logical block on the device.
-            return 16 + recurrent_bytes + sum(packed_page_bytes(spec) for spec in attention.kv_cache_specs.values())
+            bf16_units = packed_bf16_units(vllm_config)
+            address_bytes = 8 * bf16_units
+            return (
+                address_bytes
+                + recurrent_bytes
+                + sum(packed_page_bytes(spec, bf16_units) for spec in attention.kv_cache_specs.values())
+            )
         extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
         if extra_config is not None and kv_cache_groups and get_cache_reuse_policy(vllm_config) is not None:
             probe = self.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)

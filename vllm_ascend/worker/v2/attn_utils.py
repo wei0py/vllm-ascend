@@ -97,7 +97,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     requires_padded_page_layout,
 )
-from vllm_ascend.core.mixed_kv_arena import use_packed_kv
+from vllm_ascend.core.mixed_kv_arena import packed_bf16_units, packed_unit_row_width, use_packed_kv
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1710,7 +1710,7 @@ def _can_use_unified_kv_cache(
     return True
 
 
-def _allocate_packed_kv_cache(kv_cache_config, device) -> dict[str, Any]:
+def _allocate_packed_kv_cache(kv_cache_config, device, bf16_units=2) -> dict[str, Any]:
     layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
     num_units = kv_cache_config.num_blocks - 1
     descriptors = kv_cache_config.kv_cache_tensors
@@ -1730,7 +1730,9 @@ def _allocate_packed_kv_cache(kv_cache_config, device) -> dict[str, Any]:
                 caches[name] = create_cache_component_views(raw, shapes, spec.dtypes, descriptor.block_stride)
             else:
                 raw = backing.narrow(0, start, descriptor.layer_stride)
-                raw = raw.view(num_units, 2, spec.block_size, spec.num_kv_heads, spec.head_size + 4)
+                raw = raw.view(
+                    num_units, 2, spec.block_size, spec.num_kv_heads, packed_unit_row_width(spec, bf16_units)
+                )
                 caches[name] = raw.unbind(1)
     if recurrent_offset < backing.numel():
         backing[recurrent_offset:].zero_()
@@ -1758,7 +1760,7 @@ def allocate_kv_cache_main(
     if use_packed_kv(vllm_config):
         if get_shared_kv_cache_layers(vllm_config):
             raise ValueError("Packed KV requires dedicated cache ownership for each attention layer.")
-        return _allocate_packed_kv_cache(kv_cache_config, device)
+        return _allocate_packed_kv_cache(kv_cache_config, device, packed_bf16_units(vllm_config))
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 

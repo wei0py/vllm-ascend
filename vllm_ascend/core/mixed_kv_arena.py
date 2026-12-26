@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Allocation of one or two equally sized storage units per logical page."""
+"""Allocation of equally sized storage units for variable-width KV pages."""
 
 from dataclasses import dataclass
 
@@ -11,10 +11,21 @@ from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
+STORAGE_PRECISIONS = ("bf16", "int8", "int4")
+
 
 def use_packed_kv(vllm_config) -> bool:
     config = (vllm_config.additional_config or {}).get("mixed_kv_cache_config", {})
     return config.get("enabled") is True and config.get("packed_pages") is True
+
+
+def packed_bf16_units(vllm_config) -> int:
+    config = (vllm_config.additional_config or {}).get("mixed_kv_cache_config", {})
+    return 4 if config.get("packed_int4") is True else 2
+
+
+def units_for_precision(precision: str, bf16_units: int) -> int:
+    return max(1, bf16_units >> STORAGE_PRECISIONS.index(precision))
 
 
 def supports_mixed_kv_attention(spec) -> bool:
@@ -49,25 +60,33 @@ def packed_attention_group_id(groups) -> int:
     return attention_id
 
 
-def packed_page_bytes(spec) -> int:
-    return 2 * spec.block_size * spec.num_kv_heads * (spec.head_size + 4)
+def packed_unit_row_width(spec, bf16_units: int) -> int:
+    payload_width = 2 * spec.head_size // bf16_units
+    if payload_width % 4:
+        raise ValueError("Four-unit packed KV requires a head size divisible by eight.")
+    return payload_width + 4  # One aligned FP32 scale in every unit row.
+
+
+def packed_page_bytes(spec, bf16_units: int = 2) -> int:
+    return 2 * spec.block_size * spec.num_kv_heads * packed_unit_row_width(spec, bf16_units)
 
 
 @dataclass(slots=True)
 class ArenaUpdates:
-    pages: dict[int, tuple[int, int]]
-    downshifts: list[tuple[int, int, int]]
+    pages: dict[int, tuple[int, ...]]
+    downshifts: list[tuple[tuple[int, ...], int]]
 
 
 class MixedKVArena:
-    def __init__(self, num_units: int) -> None:
-        if num_units < 2:
-            raise ValueError("The packed KV arena needs at least two storage units.")
+    def __init__(self, num_units: int, bf16_units: int = 2) -> None:
+        if num_units < bf16_units:
+            raise ValueError("The packed KV arena needs enough storage units for a BF16 page.")
         self.num_units = num_units
+        self.bf16_units = bf16_units
         self._free_units = list(reversed(range(num_units)))
-        self._pages: dict[int, tuple[int, int]] = {}
-        self._updates: dict[int, tuple[int, int]] = {}
-        self._downshifts: dict[int, tuple[int, int, int]] = {}
+        self._pages: dict[int, tuple[int, ...]] = {}
+        self._updates: dict[int, tuple[int, ...]] = {}
+        self._downshifts: dict[int, tuple[tuple[int, ...], int]] = {}
 
     @property
     def used_pages(self) -> int:
@@ -78,7 +97,7 @@ class MixedKVArena:
         return self.num_units - len(self._free_units)
 
     def free_pages(self, precision: str) -> int:
-        return len(self._free_units) // (2 if precision == "bf16" else 1)
+        return len(self._free_units) // units_for_precision(precision, self.bf16_units)
 
     def allocate(self, block_ids: list[int], precision: str) -> None:
         if len(block_ids) > self.free_pages(precision):
@@ -87,30 +106,29 @@ class MixedKVArena:
             block_id <= 0 or block_id in self._pages for block_id in block_ids
         ):
             raise RuntimeError("Packed KV allocation needs distinct unallocated logical blocks.")
+        units_per_page = units_for_precision(precision, self.bf16_units)
         for block_id in block_ids:
-            base = self._free_units.pop()
-            extra = self._free_units.pop() if precision == "bf16" else -1
-            self._pages[block_id] = self._updates[block_id] = (base, extra)
+            units = tuple(self._free_units.pop() for _ in range(units_per_page))
+            self._pages[block_id] = self._updates[block_id] = units
 
     def free(self, block_ids: list[int]) -> None:
         for block_id in block_ids:
-            base, extra = self._pages.pop(block_id)
+            units = self._pages.pop(block_id)
             self._updates.pop(block_id, None)
             self._downshifts.pop(block_id, None)
-            self._free_units.append(base)
-            if extra >= 0:
-                self._free_units.append(extra)
+            self._free_units.extend(units)
 
     def downshift(self, block_ids: list[int], resident_tokens: int, block_size: int) -> None:
+        int8_units = units_for_precision("int8", self.bf16_units)
         for offset, block_id in enumerate(block_ids):
-            base, extra = self._pages[block_id]
-            if extra < 0:
+            units = self._pages[block_id]
+            if len(units) != self.bf16_units:
                 continue
             valid = min(block_size, resident_tokens - offset * block_size)
             if valid > 0:
-                self._downshifts[block_id] = (base, extra, valid)
-            self._pages[block_id] = self._updates[block_id] = (base, -1)
-            self._free_units.append(extra)
+                self._downshifts[block_id] = (units, valid)
+            self._pages[block_id] = self._updates[block_id] = units[:int8_units]
+            self._free_units.extend(units[int8_units:])
 
     def take_updates(self) -> ArenaUpdates:
         updates = ArenaUpdates(self._updates, list(self._downshifts.values()))
