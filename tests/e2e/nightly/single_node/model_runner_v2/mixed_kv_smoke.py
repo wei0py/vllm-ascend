@@ -69,12 +69,24 @@ def verify(log_path, mode, packed=False, check_capacity=False):
             if not marker:
                 continue
             record, _ = json.JSONDecoder().raw_decode(payload)
-            if record["attention_layers"] == 0:
+            formats = record["formats"]
+            scheduled = {formats[request_id][0] for request_id in record["requests"]}
+            if record["attention_layers"] == 0 and not packed and scheduled == {"bf16"}:
                 continue
             if packed and record.get("packed_total_units") is None:
                 raise SystemExit(f"The worker did not report a packed KV arena in {log_path}")
             forward_id = str(record["id"])
-            formats = record["formats"]
+            expected = record.get("expected_attention_layers", 0)
+            executed = record.get("executed_formats")
+            if not expected or record["attention_layers"] != expected or executed != dict.fromkeys(scheduled, expected):
+                raise SystemExit(f"Incomplete KV format execution in forward {forward_id} of {log_path}")
+            planned_conversion = bool(record.get("packed_downshift_tokens")) or any(
+                convert for _, convert in formats.values()
+            )
+            if record.get("converted_layers") != (expected if planned_conversion else 0):
+                raise SystemExit(f"Incomplete resident KV conversion in forward {forward_id} of {log_path}")
+            if planned_conversion:
+                conversions.append(forward_id)
             decode_formats = {formats[request_id][0] for request_id in record["decode"]}
             if decode_formats == {"bf16", "int8"}:
                 mixed_steps.append(forward_id)
@@ -83,8 +95,6 @@ def verify(log_path, mode, packed=False, check_capacity=False):
                     total = record["packed_total_units"]
                     if used <= total < 2 * record["packed_used_pages"]:
                         capacity_steps.append(forward_id)
-            if record.get("packed_downshift_tokens", 0) or any(convert for _, convert in formats.values()):
-                conversions.append(forward_id)
     if not mixed_steps:
         raise SystemExit(f"No same-forward BF16/INT8 decode verified in {log_path}")
     if mode == "auto" and not conversions:

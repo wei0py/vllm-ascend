@@ -61,6 +61,7 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kerne
         ("downshift", "high", "new-low"),
         {"downshift": ("int8", False), "high": ("bf16", False), "new-low": ("int8", False)},
         packed=packed,
+        executed_formats={},
     )
     block_tables = torch.arange(1, 4, dtype=torch.int32).unsqueeze(-1)
     if kernel_block_size == 1:
@@ -96,6 +97,8 @@ def test_downshift_releases_a_unit_for_another_request_in_the_same_forward(kerne
         rtol=0.02,
     )
     assert step.attention_layers == 1
+    assert step.executed_formats == {"bf16": 1, "int8": 1}
+    assert step.converted_layers == 1
 
 
 @pytest.mark.parametrize("resident_tokens", [0, 3])

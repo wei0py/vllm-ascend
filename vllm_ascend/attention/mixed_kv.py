@@ -40,6 +40,8 @@ class MixedKVStep:
     plans: dict[tuple[int, int], list[FormatBatch]] = field(default_factory=dict)
     attention_layers: int = 0
     packed: PackedKVStep | None = None
+    executed_formats: dict[str, int] | None = None
+    converted_layers: int = 0
 
     @cached_property
     def uses_int8(self) -> bool:
@@ -250,10 +252,12 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
     plan_key = (id(metadata), block_size)
     if plan_key not in step.plans:
         step.plans[plan_key] = _make_plan(step, metadata, block_size)
-    if step.packed is not None and step.packed.conversions is not None:
-        base, extra, offsets = step.packed.conversions
+    packed_conversions = step.packed.conversions if step.packed is not None else None
+    if packed_conversions is not None:
+        base, extra, offsets = packed_conversions
         for cache in caches:
             write_packed_int8(cache, base, offsets, read_packed_bf16(cache, base, extra, offsets))
+    converted = packed_conversions is not None
     for plan in step.plans[plan_key]:
         args = (query, key, value, caches, metadata.slot_mapping, plan, block_size)
         if step.packed is None:
@@ -275,6 +279,12 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
             sparse_mode=0 if decode else 3,
         )
         output.index_copy_(0, plan.query_rows, result.reshape_as(q))
+        if step.executed_formats is not None:
+            counts = step.executed_formats
+            counts[plan.precision] = counts.get(plan.precision, 0) + 1
+            converted |= step.packed is None and plan.convert_rows.numel() > 0
+    if step.executed_formats is not None and converted:
+        step.converted_layers += 1
     step.attention_layers += 1
     return output
 

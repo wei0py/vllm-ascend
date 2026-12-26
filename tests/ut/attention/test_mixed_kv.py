@@ -75,7 +75,7 @@ def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():
         slot_mapping=torch.tensor([3, 5, 8]),
         attn_mask=torch.ones(2, 2, dtype=torch.bool),
     )
-    step = MixedKVStep(("low", "high"), {"high": ("bf16", False), "low": ("int8", True)})
+    step = MixedKVStep(("low", "high"), {"high": ("bf16", False), "low": ("int8", True)}, executed_formats={})
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
 
     with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
@@ -103,3 +103,5 @@ def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():
     )
     assert torch.all(k_cache[0] == -9)
     assert step.attention_layers == 1
+    assert step.executed_formats == {"bf16": 1, "int8": 1}
+    assert step.converted_layers == 1

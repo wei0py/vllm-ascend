@@ -927,6 +927,13 @@ class NPUModelRunner(GPUModelRunner):
                                     "decode": step.decode_request_ids,
                                     "formats": step.formats,
                                     "attention_layers": step.attention_layers,
+                                    "expected_attention_layers": sum(
+                                        len(group.layer_names)
+                                        for group in self.kv_cache_config.kv_cache_groups
+                                        if group.manager_cls is FullAttentionManager
+                                    ),
+                                    "executed_formats": step.executed_formats,
+                                    "converted_layers": step.converted_layers,
                                     "packed_used_units": step.packed.used_units if step.packed is not None else None,
                                     "packed_used_pages": (step.packed.used_pages if step.packed is not None else None),
                                     "packed_total_units": (
@@ -1442,7 +1449,12 @@ class NPUModelRunner(GPUModelRunner):
                 for request_id, is_prefill in zip(req_ids, batch.is_prefilling_np, strict=True)
                 if not is_prefill
             )
-            step = MixedKVStep(req_ids, formats, decode_ids)
+            step = MixedKVStep(
+                req_ids,
+                formats,
+                decode_ids,
+                executed_formats={} if self.ascend_config.mixed_kv_cache_config.trace else None,
+            )
             if self._packed_kv_addresses is not None:
                 packed_meta = scheduler_output.kv_cache_packed_metadata
                 if packed_meta is None:

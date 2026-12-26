@@ -96,7 +96,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention group in a dense or GDN hybrid model. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
-| `trace` | `false` | Log the request formats and executed attention layers for each forward. |
+| `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |
 
 ```bash
 vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \
