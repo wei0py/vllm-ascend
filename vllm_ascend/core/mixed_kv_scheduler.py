@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from vllm.exceptions import VLLMValidationError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import KVCachePackedMetadata
@@ -16,7 +17,7 @@ def request_precision(params) -> str:
     extra_args = getattr(params, "extra_args", None) or {}
     precision = extra_args.get(REQUEST_KEY, "bf16")
     if precision not in PRECISIONS:
-        raise ValueError(f"{REQUEST_KEY} must be one of {', '.join(PRECISIONS)}.")
+        raise VLLMValidationError(f"Choose one of {', '.join(PRECISIONS)}.", parameter=REQUEST_KEY, value=precision)
     return precision
 
 

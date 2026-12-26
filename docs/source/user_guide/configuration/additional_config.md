@@ -108,6 +108,7 @@ Send `{"vllm_xargs":{"kv_cache_precision":"int8"}}` in a Chat Completions reques
 The choices are `bf16` (default), `int8`, and `auto`. For the offline engine,
 set the same key in `SamplingParams(extra_args=...)`. An `auto` request
 starts with BF16 and can switch to INT8 once at a scheduler boundary.
+The API returns HTTP 400 for an invalid precision value.
 INT8 pages use symmetric per-token/head scales. Mixed steps dequantize
 the referenced KV into temporary tensors for FIA.
 

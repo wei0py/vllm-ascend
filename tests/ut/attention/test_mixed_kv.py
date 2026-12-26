@@ -15,6 +15,20 @@ from vllm_ascend.attention.mixed_kv import (
 )
 
 
+def test_request_precision_rejects_invalid_values_as_client_errors():
+    from vllm import SamplingParams
+    from vllm.exceptions import VLLMValidationError
+
+    from vllm_ascend.core.mixed_kv_scheduler import request_precision
+
+    assert request_precision(SamplingParams()) == "bf16"
+    for precision in ("bf16", "int8", "auto"):
+        assert request_precision(SamplingParams(extra_args={"kv_cache_precision": precision})) == precision
+    with pytest.raises(VLLMValidationError) as exc:
+        request_precision(SamplingParams(extra_args={"kv_cache_precision": "fp4"}))
+    assert exc.value.parameter == "kv_cache_precision"
+
+
 @pytest.mark.parametrize("hnd", [False, True])
 def test_int8_round_trip_preserves_adjacent_bf16_rows(hnd):
     blocks, tokens, heads, width = 4, 4, 2, 8
