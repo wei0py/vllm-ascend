@@ -94,6 +94,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | --- | --- | --- |
 | `enabled` | `false` | Enable per-request attention KV formats. |
 | `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention group in a dense or GDN hybrid model. |
+| `optimize_decode` | `false` | When a fixed-page batch contains only decode tokens, gather INT8 data and scales together and run one FIA per layer. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |
@@ -111,6 +112,11 @@ starts with BF16 and can switch to INT8 once at a scheduler boundary.
 The API returns HTTP 400 for an invalid precision value.
 INT8 pages use symmetric per-token/head scales. Mixed steps dequantize
 the referenced KV into temporary tensors for FIA.
+
+With `optimize_decode=true`, fixed-page mixed decode combines the materialized
+BF16 inputs into one TND FIA call per attention layer. The worker trace
+reports the mixed path's actual call count in `fia_calls`. Measure throughput
+with `trace=false` after confirming the selected path.
 
 With `packed_pages=true`, BF16 pages store two byte planes in two storage
 units. INT8 pages use one unit with an FP32 scale per token and head.

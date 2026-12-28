@@ -37,6 +37,7 @@ def probe(args):
                 "enabled": True,
                 "trace": True,
                 "packed_pages": args.packed,
+                "optimize_decode": args.optimize_decode,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
             }
@@ -117,11 +118,12 @@ def response_id_for_trace(request_id, response_formats):
     return None
 
 
-def verify(log_path, mode, packed=False, check_capacity=False, response_formats=None):
+def verify(log_path, mode, packed=False, check_capacity=False, response_formats=None, *, optimize_decode=False):
     mixed_steps = []
     conversions = []
     capacity_steps = []
     previous_bf16 = set()
+    optimized_steps = []
     with Path(log_path).open(errors="replace") as stream:
         for line in stream:
             _, marker, payload = line.partition(TRACE_PREFIX)
@@ -174,6 +176,10 @@ def verify(log_path, mode, packed=False, check_capacity=False, response_formats=
                 or any(request_id in previous_bf16 and formats[request_id][0] == "int8" for request_id in decode_ids)
             ):
                 mixed_steps.append(forward_id)
+                if optimize_decode and len(record["decode"]) == len(record["requests"]):
+                    if record.get("fia_calls") != expected:
+                        raise SystemExit(f"Expected one FIA call per attention layer in forward {forward_id}")
+                    optimized_steps.append(forward_id)
                 if packed:
                     used = record["packed_used_units"]
                     total = record["packed_total_units"]
@@ -181,6 +187,8 @@ def verify(log_path, mode, packed=False, check_capacity=False, response_formats=
                         capacity_steps.append(forward_id)
     if not mixed_steps:
         raise SystemExit(f"No same-forward BF16/INT8 decode verified in {log_path}")
+    if optimize_decode and not optimized_steps:
+        raise SystemExit(f"No pure mixed decode with one FIA call per layer in {log_path}")
     if mode == "auto" and not conversions:
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
     if check_capacity and not capacity_steps:
@@ -190,6 +198,8 @@ def verify(log_path, mode, packed=False, check_capacity=False, response_formats=
         print(f"Verified decode beyond all-BF16 capacity: {', '.join(capacity_steps)}")
     if conversions:
         print(f"Verified resident conversions: {', '.join(conversions)}")
+    if optimized_steps:
+        print(f"Verified one FIA call per layer: {', '.join(optimized_steps)}")
     print(f"Worker trace: {log_path}")
 
 
@@ -201,6 +211,9 @@ def main():
     parser.add_argument("--memory-utilization", type=float, default=0.5)
     parser.add_argument("--packed", action="store_true", help="Use the packed attention cache")
     parser.add_argument(
+        "--optimize-decode", action="store_true", help="Verify a single FIA call per mixed decode layer"
+    )
+    parser.add_argument(
         "--check-capacity", action="store_true", help="Require mixed decode beyond the 32-unit arena's BF16 capacity"
     )
     parser.add_argument("--log", required=True, type=Path)
@@ -208,6 +221,8 @@ def main():
     args = parser.parse_args()
     if args.check_capacity and not args.packed:
         parser.error("--check-capacity requires --packed")
+    if args.optimize_decode and args.packed:
+        parser.error("--optimize-decode requires fixed pages")
     if args.base_url:
         if not args.log.is_file():
             parser.error("--base-url requires an existing server log at --log")
@@ -218,7 +233,14 @@ def main():
             raise SystemExit(f"Chat completions returned HTTP {error.code}: {detail}") from error
         except URLError as error:
             raise SystemExit(f"Could not reach the OpenAI server: {error.reason}") from error
-        verify(args.log, args.mode, args.packed, args.check_capacity, response_formats)
+        verify(
+            args.log,
+            args.mode,
+            args.packed,
+            args.check_capacity,
+            response_formats,
+            optimize_decode=args.optimize_decode,
+        )
         return
     if args.worker:
         probe(args)
@@ -232,7 +254,7 @@ def main():
         )
     if result.returncode:
         raise SystemExit(f"Ascend worker failed with status {result.returncode}. See {args.log}")
-    verify(args.log, args.mode, args.packed, args.check_capacity)
+    verify(args.log, args.mode, args.packed, args.check_capacity, optimize_decode=args.optimize_decode)
 
 
 if __name__ == "__main__":
