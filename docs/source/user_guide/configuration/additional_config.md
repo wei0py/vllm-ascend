@@ -95,6 +95,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | `enabled` | `false` | Enable per-request attention KV formats. |
 | `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention group in a dense or GDN hybrid model. |
 | `packed_int4` | `false` | Split the packed pool into smaller units so BF16, INT8 and INT4 pages use four, two and one unit respectively. Requires `packed_pages`. |
+| `optimize_decode` | `false` | In a decode-only batch, read quantized data and scales together and merge formats into one FIA call per layer. Applies to fixed and packed pages. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |
@@ -113,6 +114,13 @@ The API returns HTTP 400 for an invalid precision value.
 INT8 and INT4 pages use symmetric FP32 scales per token and head. INT4 packs
 two signed values into one byte. Mixed steps gather and dequantize the referenced
 KV into temporary BF16 tensors for FIA.
+
+With `optimize_decode=true`, fixed and packed pages share the fused decode
+dispatch. Verify all three formats and a single FIA call per layer with
+`mixed_kv_smoke.py --mode int4 --optimize-decode`. The worker trace reports the
+mixed path's call count in `fia_calls`. For packed INT4 capacity, add
+`--packed --packed-int4 --check-capacity` and set `--capacity-block-size` to
+the effective attention page size. Measure throughput with `trace=false`.
 
 With `packed_pages=true`, BF16 uses two units, and INT8 and INT4 each use one
 unit. Enable `packed_int4` for four, two and one unit respectively. That

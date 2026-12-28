@@ -91,7 +91,13 @@ def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():
         slot_mapping=torch.tensor([3, 5, 8]),
         attn_mask=torch.ones(2, 2, dtype=torch.bool),
     )
-    step = MixedKVStep(("low", "high"), {"high": ("bf16", False), "low": ("int8", True)}, executed_formats={})
+    step = MixedKVStep(
+        ("low", "high"),
+        {"high": ("bf16", False), "low": ("int8", True)},
+        decode_request_ids=("low",),
+        executed_formats={},
+        optimize_decode=True,
+    )
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
 
     with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
@@ -121,3 +127,54 @@ def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():
     assert step.attention_layers == 1
     assert step.executed_formats == {"bf16": 1, "int8": 1}
     assert step.converted_layers == 1
+    assert step.fia_calls == 2
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+@pytest.mark.parametrize(
+    "formats", [("int8", "bf16", "int8"), ("int8", "int8", "int8"), ("int8", "bf16", "int4"), ("int4",) * 3]
+)
+def test_fixed_decode_optimization_preserves_lengths_order_and_cache(formats, hnd):
+    generator = torch.Generator().manual_seed(63)
+    query, key, value = torch.randn(3, 3, 2, 8, generator=generator, dtype=torch.bfloat16)
+    cache_shape = (6, 2, 2, 8)
+    initial = torch.randn(2, *cache_shape, generator=generator, dtype=torch.bfloat16)
+    ids = ("first", "second", "third")
+    converts = formats[0] == "int8"
+    choices = {
+        request_id: (fmt, i == 0 and converts) for i, (request_id, fmt) in enumerate(zip(ids, formats, strict=True))
+    }
+    metadata = SimpleNamespace(
+        causal=True,
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[3, 2, 4],
+        block_tables=torch.tensor([[1, 2], [3, 0], [4, 5]], dtype=torch.int32),
+        slot_mapping=torch.tensor([4, 7, 11]),
+        attn_mask=None,
+    )
+    impl = SimpleNamespace(use_bnsd_kv_cache=hnd, num_heads=2, num_kv_heads=2, scale=8**-0.5)
+
+    results = []
+    for optimize in (False, True):
+        caches = initial.clone().unbind(0)
+        if hnd:
+            caches = tuple(cache.transpose(1, 2).contiguous() for cache in caches)
+        for cache in caches:
+            view = cache.transpose(1, 2) if hnd else cache
+            resident = (((1, 0), (1, 1)), ((3, 0),), ((4, 0), (4, 1), (5, 0)))
+            for index, (fmt, positions) in enumerate(zip(formats, resident, strict=True)):
+                if fmt == "bf16" or (index == 0 and converts):
+                    continue
+                pages, offsets = torch.tensor(positions).unbind(-1)
+                write_quantized(view, pages, offsets, view[pages, offsets], fmt)
+        step = MixedKVStep(ids, choices, decode_request_ids=ids, executed_formats={}, optimize_decode=optimize)
+        with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
+            output = forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
+        assert step.fia_calls == (1 if optimize else len(set(formats)))
+        assert step.executed_formats == dict.fromkeys(formats, 1)
+        assert step.converted_layers == int(converts)
+        results.append((output, *caches))
+
+    torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
+    for baseline, optimized in zip(results[0][1:], results[1][1:], strict=True):
+        assert torch.equal(baseline.view(torch.uint8), optimized.view(torch.uint8))

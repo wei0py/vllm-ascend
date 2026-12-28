@@ -57,17 +57,11 @@ def test_downshift_releases_storage_for_another_request_in_the_same_forward(
     old_units = torch.tensor([original[1], original[2]])
     offset = torch.zeros(2, dtype=torch.long)
     # Interleaved component planes match the strided NPU backing.
-    cache_k, cache_v = torch.zeros(arena.num_units, 2, 2, 1, 16 // bf16_units + 4, dtype=torch.uint8).unbind(1)
-    for cache, data in ((cache_k, keys), (cache_v, values)):
+    backing = torch.zeros(arena.num_units, 2, 2, 1, 16 // bf16_units + 4, dtype=torch.uint8)
+    for cache, data in zip(backing.unbind(1), (keys, values), strict=True):
         write_packed_bf16(cache, old_units, offset, data[[0, 2]])
         assert torch.equal(read_packed_bf16(cache, old_units, offset), data[[0, 2]])
 
-    step = MixedKVStep(
-        ("downshift", "high", "new-low"),
-        {"downshift": ("int8", False), "high": ("bf16", False), "new-low": (new_precision, False)},
-        packed=packed,
-        executed_formats={},
-    )
     block_tables = torch.arange(1, 4, dtype=torch.int32).unsqueeze(-1)
     if kernel_block_size == 1:
         block_tables = block_tables * 2 + torch.arange(2, dtype=torch.int32)
@@ -80,10 +74,33 @@ def test_downshift_releases_storage_for_another_request_in_the_same_forward(
         attn_mask=None,
     )
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
-    with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
-        result = forward_mixed_kv(
-            impl, step, query, keys[[1, 3, 4]], values[[1, 3, 4]], (cache_k, cache_v), metadata, torch.empty_like(query)
-        )
+    ids = ("downshift", "high", "new-low")
+    formats = dict(zip(ids, (("int8", False), ("bf16", False), (new_precision, False)), strict=True))
+    results = []
+    for optimize in (False, True):
+        step = MixedKVStep(ids, formats, ids, packed=packed, executed_formats={}, optimize_decode=optimize)
+        current = backing.clone()
+        with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
+            result = forward_mixed_kv(
+                impl,
+                step,
+                query,
+                keys[[1, 3, 4]],
+                values[[1, 3, 4]],
+                current.unbind(1),
+                metadata,
+                torch.empty_like(query),
+            )
+        assert step.attention_layers == 1
+        assert step.executed_formats == dict.fromkeys(("bf16", "int8", new_precision), 1)
+        assert step.converted_layers == 1
+        assert step.fia_calls == (1 if optimize else len(step.executed_formats))
+        results.append((result, current))
+
+    torch.testing.assert_close(results[0][0], results[1][0], atol=0, rtol=0)
+    assert torch.equal(results[0][1], results[1][1])
+    result, current = results[1]
+    _, cache_v = current.unbind(1)
 
     ref, _ = _reference_fia(
         query=query,
@@ -102,9 +119,6 @@ def test_downshift_releases_storage_for_another_request_in_the_same_forward(
         atol=0.01,
         rtol=0.02,
     )
-    assert step.attention_layers == 1
-    assert step.executed_formats == dict.fromkeys(("bf16", "int8", new_precision), 1)
-    assert step.converted_layers == 1
 
 
 @pytest.mark.parametrize("resident_tokens", [0, 3])
