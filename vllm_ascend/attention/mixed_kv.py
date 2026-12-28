@@ -44,11 +44,21 @@ class DecodePlan:
 
 
 @dataclass
+class DecodeWriteBatch:
+    precision: str
+    query_rows: torch.Tensor | None
+    pages: torch.Tensor
+    offsets: torch.Tensor
+
+
+@dataclass
 class FusedDecodePlan:
     descriptors: torch.Tensor
+    request_order: list[int]
+    reordered_rows: torch.Tensor | None
     query_ends: list[int]
     kv_ends: list[int]
-    precisions: tuple[str, ...]
+    writes: list[DecodeWriteBatch]
 
 
 @dataclass
@@ -74,6 +84,8 @@ class MixedKVStep:
     fuse_decode_kv: bool = False
     fused_decode_plans: dict[tuple[int, int], FusedDecodePlan | None] = field(default_factory=dict)
     fused_kv_layers: int = 0
+    verify_fused_decode_kv: bool = False
+    verified_fused_kv_layers: int = 0
     paged_qdq: bool = False
     paged_qdq_plans: dict[tuple[int, int], PagedQDQPlan] = field(default_factory=dict)
     paged_qdq_layers: int = 0
@@ -414,27 +426,81 @@ def _make_fused_decode_plan(step, metadata, block_size, tile_size) -> FusedDecod
         or metadata.slot_mapping.numel() < count
     ):
         return None
-    precisions = []
-    headers = []
-    tiles = []
-    kv_ends = []
-    start = 0
+    rows_by_precision: dict[str, list[int]] = {}
     for row, (request, length) in enumerate(zip(step.request_ids, lengths, strict=True)):
         precision, convert = step.formats[request]
         if convert or not 0 < length <= metadata.block_tables.shape[1] * block_size:
             return None
-        precisions.append(precision)
-        code = STORAGE_PRECISIONS.index(precision)
-        headers.append((0, 0, 0, 0, code))
-        for pos in range(0, length, tile_size):
-            tiles.append((row, pos, min(length - pos, tile_size), start + pos, code))
-        start += length
-        kv_ends.append(start)
-    # One metadata transfer per forward, independent of the layer count.
-    descriptors = torch.tensor(headers + tiles, dtype=torch.int32, device="cpu").to(
+        rows_by_precision.setdefault(precision, []).append(row)
+
+    # Preserve the FIA batch order of the grouped reference. The gather
+    # writes each request directly at its destination without a history cat.
+    tiles = []
+    kv_ends = []
+    request_order = []
+    slots = metadata.slot_mapping[:count].long()
+    writes = []
+    start = 0
+    for code, precision in enumerate(STORAGE_PRECISIONS):
+        if not (rows := rows_by_precision.get(precision)):
+            continue
+        request_order.extend(rows)
+        for row in rows:
+            length = lengths[row]
+            for pos in range(0, length, tile_size):
+                tiles.append((row, pos, min(length - pos, tile_size), start + pos, code))
+            start += length
+            kv_ends.append(start)
+        query_rows = None if len(rows) == count else _indices(rows, slots)
+        write_slots = slots if query_rows is None else slots.index_select(0, query_rows)
+        writes.append(DecodeWriteBatch(precision, query_rows, write_slots // block_size, write_slots % block_size))
+    # Tile and write indices are shared by all attention layers in the step.
+    descriptors = torch.tensor(tiles, dtype=torch.int32, device="cpu").to(
         metadata.block_tables.device, non_blocking=True
     )
-    return FusedDecodePlan(descriptors, query_ends, kv_ends, tuple(dict.fromkeys(precisions)))
+    row_order = None if request_order == list(range(count)) else _indices(request_order, slots)
+    return FusedDecodePlan(descriptors, request_order, row_order, query_ends, kv_ends, writes)
+
+
+def _write_fused_decode(key, value, caches, plan):
+    count = len(plan.query_ends)
+    for batch in plan.writes:
+        rows = batch.query_rows
+        current = (
+            (key[:count], value[:count]) if rows is None else (key.index_select(0, rows), value.index_select(0, rows))
+        )
+        if batch.precision == "bf16":
+            for cache, data in zip(caches, current, strict=True):
+                cache[batch.pages, batch.offsets] = data
+        else:
+            # Batch the arithmetic for K and V. Leave the actual cache stores
+            # on the same typed PyTorch views used by the reference path.
+            codes, scales = _quantize(torch.stack(current), batch.precision)
+            for cache, data, scale in zip(caches, codes, scales, strict=True):
+                payload, scale_page = _page_views(cache, batch.precision)
+                payload[batch.pages, batch.offsets] = data
+                scale_page[batch.pages, batch.offsets] = scale
+
+
+def _verify_fused_gather(step, metadata, caches, outputs, block_size, plan):
+    start = 0
+    for row, end in zip(plan.request_order, plan.kv_ends, strict=True):
+        precision = step.formats[step.request_ids[row]][0]
+        length = end - start
+        positions = torch.arange(length, device=metadata.block_tables.device)
+        pages = metadata.block_tables[row, positions // block_size].long()
+        offsets = positions % block_size
+        for name, cache, output in zip(("K", "V"), caches, outputs, strict=True):
+            if precision == "bf16":
+                expected = cache[pages, offsets]
+            else:
+                expected = read_quantized(cache, pages, offsets, precision)
+            if not torch.equal(output[start:end].view(torch.int16), expected.view(torch.int16)):
+                raise RuntimeError(
+                    f"Fused MixKV {name} differs from the reference before FIA "
+                    f"(request row {row}, {precision}, {length} KV tokens)."
+                )
+        start = end
 
 
 def _record_attention(step, precisions, fia_calls, *, converted=False, fused=False):
@@ -539,25 +605,31 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         and len(step.decode_request_ids) == len(step.request_ids)
         and _fused_decode_layout(key, value, caches, metadata)
     ):
-        from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, write_and_gather_decode_kv
+        from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv
 
         if plan_key not in step.fused_decode_plans:
             step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, READ_TILE)
         if (fused := step.fused_decode_plans[plan_key]) is not None:
             count = len(fused.query_ends)
-            keys, values = write_and_gather_decode_kv(
-                key,
-                value,
+            _write_fused_decode(key, value, caches, fused)
+            keys, values = gather_decode_kv(
                 caches,
+                tuple(_page_views(cache, "int8") for cache in caches),
                 metadata.block_tables,
-                metadata.slot_mapping,
                 fused.descriptors,
                 fused.kv_ends[-1],
-                count,
             )
-            q = query[:count].contiguous()
-            output[:count].copy_(_attention(impl, q, keys, values, fused.query_ends, fused.kv_ends, None))
-            _record_attention(step, fused.precisions, 1, fused=True)
+            if step.verify_fused_decode_kv:
+                _verify_fused_gather(step, metadata, caches, (keys, values), block_size, fused)
+                step.verified_fused_kv_layers += 1
+            rows = fused.reordered_rows
+            q = query[:count].contiguous() if rows is None else query.index_select(0, rows)
+            result = _attention(impl, q, keys, values, fused.query_ends, fused.kv_ends, None)
+            if rows is None:
+                output[:count].copy_(result)
+            else:
+                output.index_copy_(0, rows, result)
+            _record_attention(step, (batch.precision for batch in fused.writes), 1, fused=True)
             return output
     if plan_key not in step.plans:
         plans = _make_plan(step, metadata, block_size)

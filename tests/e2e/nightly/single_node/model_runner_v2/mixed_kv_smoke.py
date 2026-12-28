@@ -53,6 +53,7 @@ def probe(args):
                 "packed_int4": args.packed_int4,
                 "optimize_decode": args.optimize_decode,
                 "fuse_decode_kv": args.fuse_decode_kv,
+                "verify_fused_decode_kv": args.fuse_decode_kv,
                 "paged_qdq": args.paged_qdq,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
@@ -226,6 +227,11 @@ def verify(
                     if fuse_decode_kv and not planned_conversion:
                         if record.get("fused_kv_layers") != expected:
                             raise SystemExit(f"Expected fused KV preparation in every layer of forward {forward_id}")
+                        if record.get("verified_fused_kv_layers") != expected:
+                            raise SystemExit(
+                                f"Missing bitwise K/V validation in forward {forward_id}. "
+                                "Enable verify_fused_decode_kv on the server."
+                            )
                         fused_steps.append(forward_id)
                 if packed:
                     used = record["packed_used_units"]
@@ -252,7 +258,7 @@ def verify(
     if optimized_steps:
         print(f"Verified one FIA call per layer: {', '.join(optimized_steps)}")
     if fused_steps:
-        print(f"Verified fused KV preparation in every layer: {', '.join(fused_steps)}")
+        print(f"Verified fused K/V against the reference before FIA in every layer: {', '.join(fused_steps)}")
     if paged_qdq_steps:
         print(f"Verified fused QDQ and native paging in every layer: {', '.join(paged_qdq_steps)}")
     print(f"Worker trace: {log_path}")

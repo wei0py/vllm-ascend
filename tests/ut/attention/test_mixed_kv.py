@@ -18,7 +18,7 @@ from vllm_ascend.attention.mixed_kv import (
 )
 
 
-def test_fused_decode_plan_keeps_request_order_and_skips_conversion():
+def test_fused_decode_plan_matches_reference_order_and_skips_conversion():
     ids = ("low", "high", "lowest")
     formats = {"low": ("int8", False), "high": ("bf16", False), "lowest": ("int4", False)}
     step = MixedKVStep(ids, formats, decode_request_ids=ids)
@@ -31,15 +31,16 @@ def test_fused_decode_plan_keeps_request_order_and_skips_conversion():
     plan = _make_fused_decode_plan(step, metadata, block_size=16, tile_size=16)
     assert plan is not None
     assert plan.query_ends == [1, 2, 3]
-    assert plan.kv_ends == [18, 21, 22]
-    assert plan.precisions == ("int8", "bf16", "int4")
+    assert plan.kv_ends == [3, 21, 22]
+    assert plan.request_order == [1, 0, 2]
+    assert plan.reordered_rows.tolist() == [1, 0, 2]
+    assert [batch.precision for batch in plan.writes] == ["bf16", "int8", "int4"]
+    assert [batch.pages.tolist() for batch in plan.writes] == [[1], [2], [5]]
+    assert [batch.offsets.tolist() for batch in plan.writes] == [[2], [1], [0]]
     assert plan.descriptors.tolist() == [
-        [0, 0, 0, 0, 1],
-        [0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 2],
-        [0, 0, 16, 0, 1],
-        [0, 16, 2, 16, 1],
-        [1, 0, 3, 18, 0],
+        [1, 0, 3, 0, 0],
+        [0, 0, 16, 3, 1],
+        [0, 16, 2, 19, 1],
         [2, 0, 1, 21, 2],
     ]
     formats["low"] = ("int8", True)
@@ -144,10 +145,13 @@ def _reference_fia(*, query, key, value, actual_seq_lengths, actual_seq_lengths_
     return torch.cat(outputs).to(query.dtype), None
 
 
-def test_fused_decode_reuses_plan_and_leaves_fia_in_request_order():
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(corrupt):
     ids = ("int4", "bf16", "int8")
     params = {fmt: (fmt, False) for fmt in ids}
-    step = MixedKVStep(ids, params, ids, executed_formats={}, optimize_decode=True, fuse_decode_kv=True)
+    step = MixedKVStep(
+        ids, params, ids, executed_formats={}, optimize_decode=True, fuse_decode_kv=True, verify_fused_decode_kv=True
+    )
     metadata = SimpleNamespace(
         causal=True,
         actual_seq_lengths_q=[1, 2, 3],
@@ -156,27 +160,65 @@ def test_fused_decode_reuses_plan_and_leaves_fia_in_request_order():
         slot_mapping=torch.tensor([50, 32, 17]),
     )
     query, key, value = torch.arange(72, dtype=torch.bfloat16).reshape(3, 3, 1, 8).unbind()
-    keys = torch.cat((key[0:1].expand(3, -1, -1), key[1:2], key[2:3].expand(2, -1, -1)))
-    values = torch.cat((value[0:1].expand(3, -1, -1), value[1:2], value[2:3].expand(2, -1, -1)))
-    caches = tuple(torch.empty((4, 16, 1, 8), dtype=torch.bfloat16) for _ in range(2))
+    caches = tuple(torch.full((4, 16, 1, 8), -9, dtype=torch.bfloat16) for _ in range(2))
+    for cache, data in zip(caches, (key, value), strict=True):
+        write_quantized(cache, torch.tensor([3, 3]), torch.tensor([0, 1]), data[0:1].expand(2, -1, -1), "int4")
+        write_quantized(cache, torch.tensor([1]), torch.tensor([0]), data[2:3], "int8")
+    baseline_caches = tuple(cache.clone() for cache in caches)
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
-    fake_triton = SimpleNamespace(READ_TILE=16, write_and_gather_decode_kv=lambda *args: (keys, values))
-    mock_modules = {
-        "torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia),
-        "vllm_ascend.ops.triton.mixed_kv_decode": fake_triton,
-    }
+
+    def gather(caches, _views, table, descriptors, _total):
+        outputs = []
+        for cache in caches:
+            parts = []
+            for request, start, length, _dest, code in descriptors.tolist():
+                pos = torch.arange(start, start + length)
+                pages, offsets = table[request, pos // 16].long(), pos % 16
+                part = (
+                    read_quantized(cache, pages, offsets, ("bf16", "int8", "int4")[code])
+                    if code
+                    else cache[pages, offsets]
+                )
+                parts.append(part)
+            outputs.append(torch.cat(parts))
+        if corrupt:
+            outputs[1][0].fill_(123)
+        return outputs
+
+    fake_triton = SimpleNamespace(READ_TILE=16, gather_decode_kv=gather)
+    with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
+        baseline = MixedKVStep(ids, params, ids, optimize_decode=True)
+        expected = forward_mixed_kv(
+            impl, baseline, query, key, value, baseline_caches, metadata, torch.empty_like(query)
+        )
+
     with (
-        patch.dict("sys.modules", mock_modules),
+        patch.dict("sys.modules", {"vllm_ascend.ops.triton.mixed_kv_decode": fake_triton}),
         patch.object(mixed_kv, "_fused_decode_layout", return_value=True),
         patch.object(mixed_kv, "_make_fused_decode_plan", wraps=_make_fused_decode_plan) as build_plan,
+        patch.object(
+            mixed_kv,
+            "_attention",
+            side_effect=lambda impl, q, k, v, q_end, kv_end, mask: _reference_fia(
+                query=q, key=k, value=v, actual_seq_lengths=q_end, actual_seq_lengths_kv=kv_end, scale=impl.scale
+            )[0],
+        ) as attention,
     ):
+        if corrupt:
+            with pytest.raises(RuntimeError, match="Fused MixKV V differs from the reference before FIA"):
+                forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
+            attention.assert_not_called()
+            assert step.verified_fused_kv_layers == 0
+            return
         for _ in range(2):
             output = forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
-            torch.testing.assert_close(output, value, rtol=0, atol=0)
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert build_plan.call_count == 1
     assert step.executed_formats == dict.fromkeys(ids, 2)
-    assert step.fia_calls == step.fused_kv_layers == step.attention_layers == 2
+    assert step.fia_calls == step.fused_kv_layers == step.verified_fused_kv_layers == step.attention_layers == 2
     assert not step.plans
+    for actual, expected_cache in zip(caches, baseline_caches, strict=True):
+        assert torch.equal(actual.view(torch.int16), expected_cache.view(torch.int16))
 
 
 def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():

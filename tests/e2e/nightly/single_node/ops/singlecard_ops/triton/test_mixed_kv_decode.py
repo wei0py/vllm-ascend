@@ -7,10 +7,18 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.mixed_kv import MixedKVStep, _make_fused_decode_plan, _qdq, read_quantized, write_quantized
+from vllm_ascend.attention.mixed_kv import (
+    MixedKVStep,
+    _make_fused_decode_plan,
+    _page_views,
+    _qdq,
+    _write_fused_decode,
+    read_quantized,
+    write_quantized,
+)
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, quantize_dequantize_kv, write_and_gather_decode_kv
+from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv, quantize_dequantize_kv
 
 
 @pytest.mark.skipif(
@@ -30,8 +38,8 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd):
     table = torch.tensor([[4, 1], [3, 0], [2, 0], [5, 0]], dtype=torch.int32)
     slots = torch.tensor([block_size + 1, 3 * block_size + 15, 2 * block_size + 32, 5 * block_size])
     metadata = SimpleNamespace(
-        block_tables=table,
-        slot_mapping=slots,
+        block_tables=table.npu(),
+        slot_mapping=slots.npu(),
         actual_seq_lengths_q=list(range(1, len(ids) + 1)),
         seq_lens_list=lengths,
     )
@@ -66,7 +74,10 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd):
                 write_quantized(cache, pages[:-1], offsets[:-1], history[:-1], fmt)
 
             new_rows.append((pages, offsets, new, fmt))
-        device_caches.append(cache.transpose(1, 2).npu().transpose(1, 2) if hnd else cache.npu())
+        # Start the cache at a nonzero allocation offset as in hybrid arenas.
+        backing = cache.transpose(1, 2) if hnd else cache
+        device_cache = torch.cat((torch.zeros_like(backing[:1]), backing)).npu()[1:]
+        device_caches.append(device_cache.transpose(1, 2) if hnd else device_cache)
         for pages, offsets, new, fmt in new_rows:
             if fmt == "bf16":
                 cache[pages[-1], offsets[-1]] = new
@@ -74,21 +85,19 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd):
             else:
                 write_quantized(cache, pages[-1:], offsets[-1:], new.unsqueeze(0), fmt)
                 per_request.append(read_quantized(cache, pages, offsets, fmt))
-        expected_outputs.append(torch.cat(per_request))
+        expected_outputs.append(torch.cat([per_request[row] for row in plan.request_order]))
         expected_caches.append(cache.view(torch.uint8))
 
-    device_inputs = inputs.npu()
-    actual_outputs = write_and_gather_decode_kv(
-        *device_inputs,
+    _write_fused_decode(*inputs.npu(), device_caches, plan)
+    actual_outputs = gather_decode_kv(
         device_caches,
-        table.npu(),
-        slots.npu(),
-        plan.descriptors.npu(),
+        tuple(_page_views(cache, "int8") for cache in device_caches),
+        metadata.block_tables,
+        plan.descriptors,
         sum(lengths),
-        len(ids),
     )
     for actual, expected in zip(actual_outputs, expected_outputs, strict=True):
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))
     for actual, expected in zip(device_caches, expected_caches, strict=True):
         torch.testing.assert_close(actual.view(torch.uint8).cpu(), expected, rtol=0, atol=0)
 
