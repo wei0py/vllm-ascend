@@ -43,7 +43,7 @@ def decode_paged_c8(
     block_size,
     softmax_scale,
 ):
-    """Run FIA directly against the original INT8 NZ pages."""
+    """Pass INT8 pages to FIA without converting the cache layout."""
     import torch_npu
 
     output, _ = torch_npu.npu_fused_infer_attention_score(
