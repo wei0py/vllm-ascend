@@ -53,6 +53,7 @@ from vllm_ascend.attention.mixed_kv import (
     forward_packed_warmup,
     prepare_paged_qdq,
 )
+from vllm_ascend.attention.paged_c8 import c8_nz_view, decode_paged_c8, quantize_c8_rows, write_c8_pages
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -1653,8 +1654,7 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
 
     def _nz_5d_view(self, cache: torch.Tensor, block_size: int) -> torch.Tensor:
         """View a KV cache tensor in NZ 5D layout: (num_blocks, num_kv_heads, head_size//nz, block_size, nz)."""
-        NZ_FMT_LAST_DIM = 32
-        return cache.view(-1, self.num_kv_heads, self.head_size // NZ_FMT_LAST_DIM, block_size, NZ_FMT_LAST_DIM)
+        return c8_nz_view(cache, self.num_kv_heads, self.head_size, block_size)
 
     def _prepare_c8_scales(self, layer: AttentionLayer, device: torch.device) -> None:
         """Shard per-channel C8 scales/offsets to this TP rank and pre-compute
@@ -1750,16 +1750,8 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
         actual_key = key[:num_actual_tokens]
         actual_value = value[:num_actual_tokens]
 
-        k_int8 = torch.clamp(
-            torch.round(actual_key * layer._c8_k_inv_scale + layer._c8_k_offset),
-            -128,
-            127,
-        ).to(torch.int8)
-        v_int8 = torch.clamp(
-            torch.round(actual_value * layer._c8_v_inv_scale + layer._c8_v_offset),
-            -128,
-            127,
-        ).to(torch.int8)
+        k_int8 = quantize_c8_rows(actual_key, layer._c8_k_inv_scale, layer._c8_k_offset)
+        v_int8 = quantize_c8_rows(actual_value, layer._c8_v_inv_scale, layer._c8_v_offset)
         return k_int8, v_int8
 
     def _forward_c8_decode(
@@ -1777,27 +1769,19 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
         key = self._nz_5d_view(self.key_cache, block_size)
         value = self._nz_5d_view(self.value_cache, block_size)
 
-        attn_output, _ = torch_npu.npu_fused_infer_attention_score(
-            query[:batch_size].unsqueeze(2),
+        output[:batch_size] = decode_paged_c8(
+            query[:batch_size],
             key,
             value,
-            key_antiquant_scale=layer._c8_k_aq_scale_nz_bnsd,
-            value_antiquant_scale=layer._c8_v_aq_scale_nz_bnsd,
-            block_table=attn_metadata.block_tables,
-            actual_seq_lengths_kv=attn_metadata.seq_lens_list,
+            layer._c8_k_aq_scale_nz_bnsd,
+            layer._c8_v_aq_scale_nz_bnsd,
+            attn_metadata.block_tables,
+            attn_metadata.seq_lens_list,
             num_heads=self.num_heads,
-            num_key_value_heads=self.num_kv_heads,
-            input_layout="BNSD",
-            scale=self.scale,
+            num_kv_heads=self.num_kv_heads,
+            softmax_scale=self.scale,
             block_size=block_size,
-            antiquant_mode=0,
-            key_antiquant_mode=0,
-            value_antiquant_mode=0,
-            inner_precise=1,
-            sparse_mode=0,
         )
-        attn_output = attn_output.squeeze(2)
-        output[:batch_size] = attn_output
         return output
 
     def _forward_c8_chunked_prefill(
@@ -1979,12 +1963,12 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
             k_cache_layer = self._nz_5d_view(self.key_cache, block_size)
             v_cache_layer = self._nz_5d_view(self.value_cache, block_size)
 
-            torch_npu.npu_scatter_pa_kv_cache(
-                key=key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key,
-                value=value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value,
-                key_cache=k_cache_layer,
-                value_cache=v_cache_layer,
-                slot_mapping=slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots,
+            write_c8_pages(
+                key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key,
+                value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value,
+                k_cache_layer,
+                v_cache_layer,
+                slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots,
             )
 
             notify_kv_cache_written()
