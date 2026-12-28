@@ -52,6 +52,7 @@ examples and links together.
 | [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [suffix_observe.md](docs/suffix_observe.md) |
 | [spec_decode/suffix_finalize.py](spec_decode/suffix_finalize.py) | MRV2 Suffix launch interface | [suffix_finalize.md](docs/suffix_finalize.md) |
 | [mamba/gdn_prepare.py](mamba/gdn_prepare.py) | `attention/gdn_attn_builder.py` | [gdn_prepare.md](docs/gdn_prepare.md) |
+| [mixed_kv_decode.py](mixed_kv_decode.py) | `attention/mixed_kv.py` | [mixed_kv_decode.md](docs/mixed_kv_decode.md) |
 | [mamba/aligned_indices.py](mamba/aligned_indices.py) | `worker/v2/model_states/mamba_hybrid.py` | [aligned_indices.md](docs/aligned_indices.md) |
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |

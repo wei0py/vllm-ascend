@@ -934,6 +934,7 @@ class NPUModelRunner(GPUModelRunner):
                                     ),
                                     "executed_formats": step.executed_formats,
                                     "fia_calls": step.fia_calls,
+                                    "fused_kv_layers": step.fused_kv_layers,
                                     "converted_layers": step.converted_layers,
                                     "packed_used_units": step.packed.used_units if step.packed is not None else None,
                                     "packed_used_pages": (step.packed.used_pages if step.packed is not None else None),
@@ -1466,6 +1467,7 @@ class NPUModelRunner(GPUModelRunner):
                 decode_ids,
                 executed_formats={} if self.ascend_config.mixed_kv_cache_config.trace else None,
                 optimize_decode=self.ascend_config.mixed_kv_cache_config.optimize_decode,
+                fuse_decode_kv=self.ascend_config.mixed_kv_cache_config.fuse_decode_kv,
             )
             if self._packed_kv_addresses is not None:
                 packed_meta = scheduler_output.kv_cache_packed_metadata

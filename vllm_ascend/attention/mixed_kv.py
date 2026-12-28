@@ -44,6 +44,14 @@ class DecodePlan:
 
 
 @dataclass
+class FusedDecodePlan:
+    descriptors: torch.Tensor
+    query_ends: list[int]
+    kv_ends: list[int]
+    precisions: tuple[str, ...]
+
+
+@dataclass
 class MixedKVStep:
     request_ids: tuple[str, ...]
     formats: dict[str, tuple[str, bool]]
@@ -56,6 +64,9 @@ class MixedKVStep:
     optimize_decode: bool = False
     decode_plans: dict[tuple[int, int], DecodePlan] = field(default_factory=dict)
     fia_calls: int = 0
+    fuse_decode_kv: bool = False
+    fused_decode_plans: dict[tuple[int, int], FusedDecodePlan | None] = field(default_factory=dict)
+    fused_kv_layers: int = 0
 
     @cached_property
     def uses_quantized_kv(self) -> bool:
@@ -353,6 +364,78 @@ def _run_decode(impl, query, key, value, caches, formats, decode, output, read_w
     output.index_copy_(0, rows, result)
 
 
+def _fused_decode_layout(key, value, caches, metadata):
+    from vllm.triton_utils import HAS_TRITON
+
+    table, slots = metadata.block_tables, metadata.slot_mapping
+    cache, value_cache = caches
+    return (
+        HAS_TRITON
+        and key.device.type == "npu"
+        and key.dtype == value.dtype == cache.dtype == value_cache.dtype == torch.bfloat16
+        and key.shape == value.shape
+        and key.stride() == value.stride()
+        and key.stride(-1) == 1
+        and cache.shape == value_cache.shape
+        and cache.stride() == value_cache.stride()
+        and key.shape[1:] == cache.shape[2:]
+        and key.shape[-1] in (64, 128, 256)
+        and all(stride % 2 == 0 for stride in cache.stride()[:-1])
+        and cache.storage_offset() % 2 == value_cache.storage_offset() % 2 == 0
+        and table.ndim == 2
+        and table.stride(1) == 1
+        and slots.ndim == 1
+        and slots.stride(0) == 1
+    )
+
+
+def _make_fused_decode_plan(step, metadata, block_size, tile_size) -> FusedDecodePlan | None:
+    count = len(step.request_ids)
+    query_ends = list(range(1, count + 1))
+    lengths = metadata.seq_lens_list
+    if (
+        not count
+        or block_size % tile_size
+        or len(step.decode_request_ids) != count
+        or metadata.actual_seq_lengths_q != query_ends
+        or len(lengths) != count
+        or metadata.block_tables.shape[0] < count
+        or metadata.slot_mapping.numel() < count
+    ):
+        return None
+    precisions = []
+    headers = []
+    tiles = []
+    kv_ends = []
+    start = 0
+    for row, (request, length) in enumerate(zip(step.request_ids, lengths, strict=True)):
+        precision, convert = step.formats[request]
+        if convert or not 0 < length <= metadata.block_tables.shape[1] * block_size:
+            return None
+        precisions.append(precision)
+        code = STORAGE_PRECISIONS.index(precision)
+        headers.append((0, 0, 0, 0, code))
+        for pos in range(0, length, tile_size):
+            tiles.append((row, pos, min(length - pos, tile_size), start + pos, code))
+        start += length
+        kv_ends.append(start)
+    # One metadata transfer per forward, independent of the layer count.
+    descriptors = torch.tensor(headers + tiles, dtype=torch.int32, device="cpu").to(
+        metadata.block_tables.device, non_blocking=True
+    )
+    return FusedDecodePlan(descriptors, query_ends, kv_ends, tuple(dict.fromkeys(precisions)))
+
+
+def _record_attention(step, precisions, fia_calls, *, converted=False, fused=False):
+    if (counts := step.executed_formats) is not None:
+        for precision in precisions:
+            counts[precision] = counts.get(precision, 0) + 1
+        step.converted_layers += int(converted)
+        step.fia_calls += fia_calls
+        step.fused_kv_layers += int(fused)
+    step.attention_layers += 1
+
+
 def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
     if key is None or value is None or len(kv_cache) != 2 or not metadata.causal:
         raise ValueError("Mixed KV requires causal attention with dedicated K and V.")
@@ -363,6 +446,32 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         raise ValueError("Mixed KV requires four-dimensional ND cache tensors.")
     block_size = caches[0].shape[1]
     plan_key = (id(metadata), block_size)
+    if (
+        step.fuse_decode_kv
+        and step.packed is None
+        and len(step.decode_request_ids) == len(step.request_ids)
+        and _fused_decode_layout(key, value, caches, metadata)
+    ):
+        from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, write_and_gather_decode_kv
+
+        if plan_key not in step.fused_decode_plans:
+            step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, READ_TILE)
+        if (fused := step.fused_decode_plans[plan_key]) is not None:
+            count = len(fused.query_ends)
+            keys, values = write_and_gather_decode_kv(
+                key,
+                value,
+                caches,
+                metadata.block_tables,
+                metadata.slot_mapping,
+                fused.descriptors,
+                fused.kv_ends[-1],
+                count,
+            )
+            q = query[:count].contiguous()
+            output[:count].copy_(_attention(impl, q, keys, values, fused.query_ends, fused.kv_ends, None))
+            _record_attention(step, fused.precisions, 1, fused=True)
+            return output
     if plan_key not in step.plans:
         plans = _make_plan(step, metadata, block_size)
         step.plans[plan_key] = plans
@@ -392,13 +501,10 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
             result = _attention(impl, q, keys, values, plan.query_ends, plan.kv_ends, metadata.attn_mask)
             output.index_copy_(0, rows, result)
         fia_calls = len(plans)
-    if (counts := step.executed_formats) is not None:
-        for plan in plans:
-            counts[plan.precision] = counts.get(plan.precision, 0) + 1
-        if packed_conversions is not None or (step.packed is None and any(plan.convert_rows.numel() for plan in plans)):
-            step.converted_layers += 1
-        step.fia_calls += fia_calls
-    step.attention_layers += 1
+    converted = packed_conversions is not None or (
+        step.packed is None and any(plan.convert_rows.numel() for plan in plans)
+    )
+    _record_attention(step, (plan.precision for plan in plans), fia_calls, converted=converted)
     return output
 
 

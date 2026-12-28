@@ -7,12 +7,45 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm_ascend.attention import mixed_kv
 from vllm_ascend.attention.mixed_kv import (
     MixedKVStep,
+    _make_fused_decode_plan,
     forward_mixed_kv,
     read_quantized,
     write_quantized,
 )
+
+
+def test_fused_decode_plan_keeps_request_order_and_skips_conversion():
+    ids = ("low", "high", "lowest")
+    formats = {"low": ("int8", False), "high": ("bf16", False), "lowest": ("int4", False)}
+    step = MixedKVStep(ids, formats, decode_request_ids=ids)
+    metadata = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[18, 3, 1],
+        block_tables=torch.tensor([[3, 2], [1, 0], [5, 0]], dtype=torch.int32),
+        slot_mapping=torch.tensor([33, 18, 80]),
+    )
+    plan = _make_fused_decode_plan(step, metadata, block_size=16, tile_size=16)
+    assert plan is not None
+    assert plan.query_ends == [1, 2, 3]
+    assert plan.kv_ends == [18, 21, 22]
+    assert plan.precisions == ("int8", "bf16", "int4")
+    assert plan.descriptors.tolist() == [
+        [0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 2],
+        [0, 0, 16, 0, 1],
+        [0, 16, 2, 16, 1],
+        [1, 0, 3, 18, 0],
+        [2, 0, 1, 21, 2],
+    ]
+    formats["low"] = ("int8", True)
+    assert _make_fused_decode_plan(step, metadata, 16, 16) is None
+    formats["low"] = ("int8", False)
+    step.decode_request_ids = ids[1:]
+    assert _make_fused_decode_plan(step, metadata, 16, 16) is None
 
 
 def test_request_precision_rejects_invalid_values_as_client_errors():
@@ -63,6 +96,41 @@ def _reference_fia(*, query, key, value, actual_seq_lengths, actual_seq_lengths_
         outputs.append(output)
         q_start, kv_start = q_end, kv_end
     return torch.cat(outputs).to(query.dtype), None
+
+
+def test_fused_decode_reuses_plan_and_leaves_fia_in_request_order():
+    ids = ("int4", "bf16", "int8")
+    params = {fmt: (fmt, False) for fmt in ids}
+    step = MixedKVStep(ids, params, ids, executed_formats={}, optimize_decode=True, fuse_decode_kv=True)
+    metadata = SimpleNamespace(
+        causal=True,
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[3, 1, 2],
+        block_tables=torch.tensor([[3], [2], [1]], dtype=torch.int32),
+        slot_mapping=torch.tensor([50, 32, 17]),
+    )
+    query, key, value = torch.arange(72, dtype=torch.bfloat16).reshape(3, 3, 1, 8).unbind()
+    keys = torch.cat((key[0:1].expand(3, -1, -1), key[1:2], key[2:3].expand(2, -1, -1)))
+    values = torch.cat((value[0:1].expand(3, -1, -1), value[1:2], value[2:3].expand(2, -1, -1)))
+    caches = tuple(torch.empty((4, 16, 1, 8), dtype=torch.bfloat16) for _ in range(2))
+    impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
+    fake_triton = SimpleNamespace(READ_TILE=16, write_and_gather_decode_kv=lambda *args: (keys, values))
+    mock_modules = {
+        "torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia),
+        "vllm_ascend.ops.triton.mixed_kv_decode": fake_triton,
+    }
+    with (
+        patch.dict("sys.modules", mock_modules),
+        patch.object(mixed_kv, "_fused_decode_layout", return_value=True),
+        patch.object(mixed_kv, "_make_fused_decode_plan", wraps=_make_fused_decode_plan) as build_plan,
+    ):
+        for _ in range(2):
+            output = forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
+            torch.testing.assert_close(output, value, rtol=0, atol=0)
+    assert build_plan.call_count == 1
+    assert step.executed_formats == dict.fromkeys(ids, 2)
+    assert step.fia_calls == step.fused_kv_layers == step.attention_layers == 2
+    assert not step.plans
 
 
 def test_mixed_forward_downshifts_only_resident_context_and_scatters_outputs():

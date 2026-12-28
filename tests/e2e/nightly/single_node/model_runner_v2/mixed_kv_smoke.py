@@ -52,6 +52,7 @@ def probe(args):
                 "packed_pages": args.packed,
                 "packed_int4": args.packed_int4,
                 "optimize_decode": args.optimize_decode,
+                "fuse_decode_kv": args.fuse_decode_kv,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
             }
@@ -141,6 +142,7 @@ def verify(
     packed_int4=False,
     block_size=128,
     optimize_decode=False,
+    fuse_decode_kv=False,
 ):
     """Check observed formats, conversion and bounded storage for each decode step."""
     mixed_steps = []
@@ -148,6 +150,7 @@ def verify(
     capacity_steps = []
     previous_bf16 = set()
     optimized_steps = []
+    fused_steps = []
     required_decode_formats = {"bf16", "int8", "int4"} if mode == "int4" else {"bf16", "int8"}
     bf16_units = 4 if packed_int4 else 2
     with Path(log_path).open(errors="replace") as stream:
@@ -211,6 +214,10 @@ def verify(
                     if record.get("fia_calls") != expected:
                         raise SystemExit(f"Expected one FIA call per attention layer in forward {forward_id}")
                     optimized_steps.append(forward_id)
+                    if fuse_decode_kv and not planned_conversion:
+                        if record.get("fused_kv_layers") != expected:
+                            raise SystemExit(f"Expected fused KV preparation in every layer of forward {forward_id}")
+                        fused_steps.append(forward_id)
                 if packed:
                     used = record["packed_used_units"]
                     total = record["packed_total_units"]
@@ -220,6 +227,8 @@ def verify(
         raise SystemExit(f"No same-forward {'/'.join(sorted(required_decode_formats))} decode verified in {log_path}")
     if optimize_decode and not optimized_steps:
         raise SystemExit(f"No pure mixed decode with one FIA call per layer in {log_path}")
+    if fuse_decode_kv and not fused_steps:
+        raise SystemExit(f"No pure mixed decode with fused KV preparation in {log_path}")
     if mode == "auto" and not conversions:
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
     if check_capacity and not capacity_steps:
@@ -231,6 +240,8 @@ def verify(
         print(f"Verified resident conversions: {', '.join(conversions)}")
     if optimized_steps:
         print(f"Verified one FIA call per layer: {', '.join(optimized_steps)}")
+    if fused_steps:
+        print(f"Verified fused KV preparation in every layer: {', '.join(fused_steps)}")
     print(f"Worker trace: {log_path}")
 
 
@@ -246,6 +257,9 @@ def main():
         "--optimize-decode", action="store_true", help="Verify a single FIA call per mixed decode layer"
     )
     parser.add_argument(
+        "--fuse-decode-kv", action="store_true", help="Verify fused KV preparation for fixed-page mixed decode"
+    )
+    parser.add_argument(
         "--check-capacity", action="store_true", help="Require mixed decode beyond a 16-page BF16 budget"
     )
     parser.add_argument("--capacity-block-size", type=int, default=128, help="Effective attention page size in tokens")
@@ -256,6 +270,8 @@ def main():
         parser.error("--check-capacity requires --packed")
     if args.packed_int4 and not args.packed:
         parser.error("--packed-int4 requires --packed")
+    if args.fuse_decode_kv and (not args.optimize_decode or args.packed):
+        parser.error("--fuse-decode-kv requires --optimize-decode and fixed pages")
     if args.capacity_block_size < 128 or args.capacity_block_size % 128:
         parser.error("--capacity-block-size must be a positive multiple of 128")
     if args.base_url:
@@ -277,6 +293,7 @@ def main():
             response_formats=response_formats,
             packed_int4=args.packed_int4,
             optimize_decode=args.optimize_decode,
+            fuse_decode_kv=args.fuse_decode_kv,
         )
         return
     if args.worker:
@@ -299,6 +316,7 @@ def main():
         packed_int4=args.packed_int4,
         block_size=args.capacity_block_size,
         optimize_decode=args.optimize_decode,
+        fuse_decode_kv=args.fuse_decode_kv,
     )
 
 

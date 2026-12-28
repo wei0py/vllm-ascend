@@ -96,6 +96,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | `packed_pages` | `false` | Use a shared variable-width KV pool for one full-attention group in a dense or GDN hybrid model. |
 | `packed_int4` | `false` | Split the packed pool into smaller units so BF16, INT8 and INT4 pages use four, two and one unit respectively. Requires `packed_pages`. |
 | `optimize_decode` | `false` | In a decode-only batch, read quantized data and scales together and merge formats into one FIA call per layer. Applies to fixed and packed pages. |
+| `fuse_decode_kv` | `false` (bool) | Prepare fixed-page KV with Triton-Ascend in single-token decode batches. Requires `enabled` and `optimize_decode`. Supports BF16, INT8 and INT4 with head size 64, 128 or 256. Steps that convert resident KV use the existing decode path. |
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |

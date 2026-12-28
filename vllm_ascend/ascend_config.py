@@ -669,9 +669,16 @@ class MixedKVCacheConfig:
     packed_pages: bool = False
     packed_int4: bool = False
     optimize_decode: bool = False
+    fuse_decode_kv: bool = False
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
     min_downshift_tokens: int = Field(default=1024, ge=1)
     trace: bool = False
+
+    @model_validator(mode="after")
+    def _validate_fuse_decode_kv(self):
+        if self.fuse_decode_kv and (not self.enabled or not self.optimize_decode or self.packed_pages):
+            raise ValueError("fuse_decode_kv requires enabled, optimize_decode and fixed KV pages.")
+        return self
 
 
 @config
