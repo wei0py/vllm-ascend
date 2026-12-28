@@ -133,7 +133,11 @@ def allocate_case(args, lengths, npu):
     k_current, v_current = (data.index_select(0, current_rows) for data in (key, value))
     score_scale = args.head_size**-0.5
     query_ends = list(range(1, len(lengths) + 1))
-    k_ascend_scale, v_ascend_scale = (scale.view(args.kv_heads, 1, args.head_size) for scale in (k_scale, v_scale))
+    scale_shape = (args.kv_heads, 1, args.head_size)
+    if use_nd:
+        # FIA expects a leading singleton dimension for ND per-channel scales.
+        scale_shape = (1, *scale_shape)
+    k_ascend_scale, v_ascend_scale = (scale.view(scale_shape) for scale in (k_scale, v_scale))
 
     def write_bf16(k, v, slots):
         npu.npu_scatter_pa_kv_cache(

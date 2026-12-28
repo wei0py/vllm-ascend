@@ -29,6 +29,8 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
     assert layout.slots[layout.latest_rows].tolist() == ([127] if use_nd else [34, 6])
     head_shape = (args.kv_heads, args.head_size)
     scale_shape = (args.kv_heads, 1, args.head_size)
+    if use_nd:
+        scale_shape = (1, *scale_shape)
     page_shape = (layout.num_pages, args.block_size, *head_shape)
     query_shape = (len(lengths), args.heads, args.head_size)
     observed = []
