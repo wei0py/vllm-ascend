@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Fused fixed-page MixKV writes and TND gathers for eager decode."""
+"""Fused MixKV row preparation for eager attention."""
 
 from vllm.triton_utils import tl, triton
 
@@ -11,15 +11,21 @@ READ_TILE = 16
 
 
 @triton.jit
+def _quantize_row(values, precision):
+    limit = tl.where(precision == 1, 127.0, 7.0)
+    data = values.to(tl.float32)
+    scale = tl.maximum(tl.div_rn(tl.max(tl.abs(data), 0), limit), 1.1754943508222875e-38)
+    quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(data, scale))
+    return tl.minimum(tl.maximum(quantized, -limit), limit), scale
+
+
+@triton.jit
 def _store_row(cache_ptr, row, values, cols, precision, HEAD_SIZE: tl.constexpr):
     if precision == 0:
         tl.store(cache_ptr + row + cols, values)
     else:
-        limit = tl.where(precision == 1, 127.0, 7.0)
-        data = values.to(tl.float32)
-        scale = tl.maximum(tl.div_rn(tl.max(tl.abs(data), 0), limit), 1.1754943508222875e-38)
-        quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(data, scale))
-        quantized = tl.minimum(tl.maximum(quantized, -limit), limit).to(tl.int32)
+        quantized, scale = _quantize_row(values, precision)
+        quantized = quantized.to(tl.int32)
         payload_ptr = (cache_ptr + row).to(tl.pointer_type(tl.int8))
         if precision == 1:
             tl.store(payload_ptr + cols, quantized.to(tl.int8))
@@ -29,6 +35,51 @@ def _store_row(cache_ptr, row, values, cols, precision, HEAD_SIZE: tl.constexpr)
             tl.store(payload_ptr + tl.arange(0, HEAD_SIZE // 2), packed.to(tl.int8))
         scale_ptr = (payload_ptr + HEAD_SIZE).to(tl.pointer_type(tl.float32))
         tl.store(scale_ptr, scale)
+
+
+@triton.jit
+def _qdq_row(values, precision):
+    if precision != 0:
+        quantized, scale = _quantize_row(values, precision)
+        values = (quantized.to(tl.int32).to(tl.float32) * scale).to(tl.bfloat16)
+    return values
+
+
+@triton.jit(do_not_specialize=["num_tasks"])
+def _qdq_mixed_kv(
+    key_ptr,
+    value_ptr,
+    keys_out_ptr,
+    values_out_ptr,
+    formats_ptr,
+    num_tasks,
+    HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    INPUT_TOKEN_STRIDE: tl.constexpr,
+    INPUT_HEAD_STRIDE: tl.constexpr,
+):
+    cols = tl.arange(0, HEAD_SIZE)
+    for task in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
+        token = task // HEADS
+        head = task % HEADS
+        precision = tl.load(formats_ptr + token)
+        src = token * INPUT_TOKEN_STRIDE + head * INPUT_HEAD_STRIDE + cols
+        dst = task * HEAD_SIZE + cols
+        tl.store(keys_out_ptr + dst, _qdq_row(tl.load(key_ptr + src), precision))
+        tl.store(values_out_ptr + dst, _qdq_row(tl.load(value_ptr + src), precision))
+
+
+def quantize_dequantize_kv(key, value, row_formats):
+    """Return contiguous BF16 current K/V rows with the requested QDQ applied."""
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+    tokens, heads, head_size = key.shape
+    keys, values = key.new_empty((2, tokens, heads, head_size)).unbind(0)
+    tasks = tokens * heads
+    _qdq_mixed_kv[(min(get_vectorcore_num(), tasks),)](
+        key, value, keys, values, row_formats, tasks, heads, head_size, *key.stride()[:2]
+    )
+    return keys, values
 
 
 @triton.jit(do_not_specialize=["num_tasks"])

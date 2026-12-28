@@ -12,6 +12,7 @@ from vllm_ascend.attention.mixed_kv import (
     MixedKVStep,
     _make_fused_decode_plan,
     forward_mixed_kv,
+    prepare_paged_qdq,
     read_quantized,
     write_quantized,
 )
@@ -60,6 +61,51 @@ def test_request_precision_rejects_invalid_values_as_client_errors():
     with pytest.raises(VLLMValidationError) as exc:
         request_precision(SamplingParams(extra_args={"kv_cache_precision": "fp4"}))
     assert exc.value.parameter == "kv_cache_precision"
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+def test_paged_qdq_matches_quantized_rows_and_converts_only_resident_history(hnd):
+    block_size = 4
+    ids = ("downshift", "high", "low")
+    formats = {"downshift": ("int8", True), "high": ("bf16", False), "low": ("int4", False)}
+    step = MixedKVStep(ids, formats, decode_request_ids=ids[:1], executed_formats={}, paged_qdq=True)
+    metadata = SimpleNamespace(
+        causal=True,
+        num_actual_tokens=5,
+        actual_seq_lengths_q=[1, 3, 5],
+        seq_lens_list=[4, 3, 2],
+        block_tables=torch.tensor([[2], [3], [4]], dtype=torch.int32),
+        slot_mapping=torch.tensor([11, 13, 14, 16, 17]),
+    )
+    generator = torch.Generator().manual_seed(8)
+    key, value = torch.randn(2, 5, 2, 8, generator=generator, dtype=torch.bfloat16).unbind()
+    views = torch.randn(2, 5, block_size, 2, 8, generator=generator, dtype=torch.bfloat16).unbind()
+    caches = tuple(cache.transpose(1, 2).contiguous() for cache in views) if hnd else views
+    impl = SimpleNamespace(use_bnsd_kv_cache=hnd)
+    resident_offsets = torch.arange(3)
+    resident_pages = torch.full_like(resident_offsets, 2)
+    saved = tuple(cache.clone() for cache in views)
+    ref = torch.empty_like(views[0])
+
+    k_qdq, v_qdq = prepare_paged_qdq(impl, step, key, value, caches, metadata)
+    for actual, data in zip((k_qdq, v_qdq), (key, value), strict=True):
+        assert torch.equal(actual[1:3].view(torch.uint8), data[1:3].view(torch.uint8))
+        for start, stop, fmt in ((0, 1, "int8"), (3, 5, "int4")):
+            offsets = torch.arange(stop - start)
+            pages = torch.zeros_like(offsets)
+            write_quantized(ref, pages, offsets, data[start:stop], fmt)
+            expected = read_quantized(ref, pages, offsets, fmt)
+            assert torch.equal(actual[start:stop].view(torch.uint8), expected.view(torch.uint8))
+
+    for cache, original in zip(caches, saved, strict=True):
+        view = cache.transpose(1, 2) if hnd else cache
+        expected = original.clone()
+        write_quantized(ref, resident_pages, resident_offsets, original[2, :3], "int8")
+        expected[2, :3] = read_quantized(ref, resident_pages, resident_offsets, "int8")
+        assert torch.equal(view.view(torch.uint8), expected.view(torch.uint8))
+    assert step.paged_qdq_layers == step.converted_layers == step.attention_layers == 1
+    assert step.executed_formats == {"int8": 1, "bf16": 1, "int4": 1}
+    assert step.fused_qdq_layers == step.fia_calls == 0
 
 
 @pytest.mark.parametrize("hnd", [False, True])

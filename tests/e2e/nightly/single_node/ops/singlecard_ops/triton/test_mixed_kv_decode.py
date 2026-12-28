@@ -7,10 +7,10 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.mixed_kv import MixedKVStep, _make_fused_decode_plan, read_quantized, write_quantized
+from vllm_ascend.attention.mixed_kv import MixedKVStep, _make_fused_decode_plan, _qdq, read_quantized, write_quantized
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, write_and_gather_decode_kv
+from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, quantize_dequantize_kv, write_and_gather_decode_kv
 
 
 @pytest.mark.skipif(
@@ -91,3 +91,26 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd):
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
     for actual, expected in zip(device_caches, expected_caches, strict=True):
         torch.testing.assert_close(actual.view(torch.uint8).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@torch.inference_mode()
+def test_fused_qdq_keeps_strided_mixed_rows_in_request_order():
+    generator = torch.Generator().manual_seed(49)
+    # Match Qwen's head size. Stride every other token as for a projection view.
+    backing = torch.randint(-12, 13, (2, 8, 4, 256), generator=generator).to(torch.bfloat16) / 2
+    rows = backing[:, ::2]
+    rows[:, 0, :, 0] = 7
+    rows[:, 2, :, 0] = 127
+    rows[:, 3, :, :] = 0
+    expected = rows.clone()
+    expected[:, 0] = _qdq(rows[:, 0], "int4")
+    expected[:, 2] = _qdq(rows[:, 2], "int8")
+    expected[:, 3] = _qdq(rows[:, 3], "int4")
+    key, value = backing.npu()[:, ::2]
+    row_formats = torch.tensor([2, 0, 1, 2], dtype=torch.int32, device="npu")
+    actual = quantize_dequantize_kv(key, value, row_formats)
+    for actual_rows, expected_rows in zip(actual, expected, strict=True):
+        assert torch.equal(actual_rows.view(torch.uint8).cpu(), expected_rows.view(torch.uint8))

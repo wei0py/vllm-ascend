@@ -53,6 +53,7 @@ def probe(args):
                 "packed_int4": args.packed_int4,
                 "optimize_decode": args.optimize_decode,
                 "fuse_decode_kv": args.fuse_decode_kv,
+                "paged_qdq": args.paged_qdq,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
             }
@@ -143,6 +144,7 @@ def verify(
     block_size=128,
     optimize_decode=False,
     fuse_decode_kv=False,
+    paged_qdq=False,
 ):
     """Check observed formats, conversion and bounded storage for each decode step."""
     mixed_steps = []
@@ -151,6 +153,7 @@ def verify(
     previous_bf16 = set()
     optimized_steps = []
     fused_steps = []
+    paged_qdq_steps = []
     required_decode_formats = {"bf16", "int8", "int4"} if mode == "int4" else {"bf16", "int8"}
     bf16_units = 4 if packed_int4 else 2
     with Path(log_path).open(errors="replace") as stream:
@@ -202,6 +205,8 @@ def verify(
             )
             if record.get("converted_layers") != (expected if planned_conversion else 0):
                 raise SystemExit(f"Incomplete resident KV conversion in forward {forward_id} of {log_path}")
+            if paged_qdq and record.get("paged_qdq_layers") != expected:
+                raise SystemExit(f"Expected paged QDQ in every layer of forward {forward_id}")
             if planned_conversion:
                 conversions.append(forward_id)
             decode_formats = {formats[request_id][0] for request_id in decode_ids}
@@ -210,6 +215,10 @@ def verify(
                 or any(request_id in previous_bf16 and formats[request_id][0] == "int8" for request_id in decode_ids)
             ):
                 mixed_steps.append(forward_id)
+                if paged_qdq and len(record["decode"]) == len(record["requests"]):
+                    if record.get("fused_qdq_layers") != expected:
+                        raise SystemExit(f"Expected fused QDQ before native attention in forward {forward_id}")
+                    paged_qdq_steps.append(forward_id)
                 if optimize_decode and len(record["decode"]) == len(record["requests"]):
                     if record.get("fia_calls") != expected:
                         raise SystemExit(f"Expected one FIA call per attention layer in forward {forward_id}")
@@ -229,6 +238,8 @@ def verify(
         raise SystemExit(f"No pure mixed decode with one FIA call per layer in {log_path}")
     if fuse_decode_kv and not fused_steps:
         raise SystemExit(f"No pure mixed decode with fused KV preparation in {log_path}")
+    if paged_qdq and not paged_qdq_steps:
+        raise SystemExit(f"No pure mixed decode passed the paged QDQ check in {log_path}")
     if mode == "auto" and not conversions:
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
     if check_capacity and not capacity_steps:
@@ -242,6 +253,8 @@ def verify(
         print(f"Verified one FIA call per layer: {', '.join(optimized_steps)}")
     if fused_steps:
         print(f"Verified fused KV preparation in every layer: {', '.join(fused_steps)}")
+    if paged_qdq_steps:
+        print(f"Verified fused QDQ and native paging in every layer: {', '.join(paged_qdq_steps)}")
     print(f"Worker trace: {log_path}")
 
 
@@ -259,6 +272,7 @@ def main():
     parser.add_argument(
         "--fuse-decode-kv", action="store_true", help="Verify fused KV preparation for fixed-page mixed decode"
     )
+    parser.add_argument("--paged-qdq", action="store_true", help="Verify mixed QDQ writes with native BF16 paging")
     parser.add_argument(
         "--check-capacity", action="store_true", help="Require mixed decode beyond a 16-page BF16 budget"
     )
@@ -272,6 +286,8 @@ def main():
         parser.error("--packed-int4 requires --packed")
     if args.fuse_decode_kv and (not args.optimize_decode or args.packed):
         parser.error("--fuse-decode-kv requires --optimize-decode and fixed pages")
+    if args.paged_qdq and (args.packed or args.optimize_decode or args.fuse_decode_kv):
+        parser.error("--paged-qdq requires fixed pages and the other decode options off")
     if args.capacity_block_size < 128 or args.capacity_block_size % 128:
         parser.error("--capacity-block-size must be a positive multiple of 128")
     if args.base_url:
@@ -294,6 +310,7 @@ def main():
             packed_int4=args.packed_int4,
             optimize_decode=args.optimize_decode,
             fuse_decode_kv=args.fuse_decode_kv,
+            paged_qdq=args.paged_qdq,
         )
         return
     if args.worker:
@@ -317,6 +334,7 @@ def main():
         block_size=args.capacity_block_size,
         optimize_decode=args.optimize_decode,
         fuse_decode_kv=args.fuse_decode_kv,
+        paged_qdq=args.paged_qdq,
     )
 
 

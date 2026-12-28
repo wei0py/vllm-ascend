@@ -52,6 +52,13 @@ class FusedDecodePlan:
 
 
 @dataclass
+class PagedQDQPlan:
+    spans: list[tuple[int, int, str]]
+    conversions: list[tuple[torch.Tensor, torch.Tensor, str]]
+    row_formats: torch.Tensor | None = None
+
+
+@dataclass
 class MixedKVStep:
     request_ids: tuple[str, ...]
     formats: dict[str, tuple[str, bool]]
@@ -67,6 +74,10 @@ class MixedKVStep:
     fuse_decode_kv: bool = False
     fused_decode_plans: dict[tuple[int, int], FusedDecodePlan | None] = field(default_factory=dict)
     fused_kv_layers: int = 0
+    paged_qdq: bool = False
+    paged_qdq_plans: dict[tuple[int, int], PagedQDQPlan] = field(default_factory=dict)
+    paged_qdq_layers: int = 0
+    fused_qdq_layers: int = 0
 
     @cached_property
     def uses_quantized_kv(self) -> bool:
@@ -434,6 +445,82 @@ def _record_attention(step, precisions, fia_calls, *, converted=False, fused=Fal
         step.fia_calls += fia_calls
         step.fused_kv_layers += int(fused)
     step.attention_layers += 1
+
+
+def _make_paged_qdq_plan(step, metadata, block_size) -> PagedQDQPlan:
+    ends = metadata.actual_seq_lengths_q
+    if not ends or len(ends) != len(step.request_ids) or ends[-1] != metadata.num_actual_tokens:
+        raise RuntimeError("Paged QDQ requires one unpadded query span per request.")
+    spans = []
+    conversions = []
+    start = 0
+    for request, end in zip(step.request_ids, ends, strict=True):
+        if end <= start:
+            raise RuntimeError("Paged QDQ received an empty query span.")
+        spans.append((start, end, step.formats[request][0]))
+        start = end
+    if any(step.formats[request][1] for request in step.request_ids):
+        for plan in _make_plan(step, metadata, block_size):
+            if plan.convert_rows.numel():
+                pages = plan.read_pages.index_select(0, plan.convert_rows)
+                offsets = plan.read_offsets.index_select(0, plan.convert_rows)
+                conversions.append((pages, offsets, plan.precision))
+    return PagedQDQPlan(spans, conversions)
+
+
+def _qdq(data: torch.Tensor, precision: str) -> torch.Tensor:
+    return _dequantize(*_quantize(data, precision), precision)
+
+
+def prepare_paged_qdq(impl, step, key, value, kv_cache, metadata):
+    """Apply the requested quantization once, then let native attention own the pages."""
+    if key is None or value is None or len(kv_cache) != 2 or not metadata.causal:
+        raise ValueError("Paged QDQ requires causal attention with dedicated K and V.")
+    caches = tuple(cache.transpose(1, 2) for cache in kv_cache) if impl.use_bnsd_kv_cache else kv_cache
+    block_size = caches[0].shape[1]
+    plan_key = (id(metadata), block_size)
+    if plan_key not in step.paged_qdq_plans:
+        step.paged_qdq_plans[plan_key] = _make_paged_qdq_plan(step, metadata, block_size)
+    plan = step.paged_qdq_plans[plan_key]
+    for pages, offsets, precision in plan.conversions:
+        for cache in caches:
+            cache[pages, offsets] = _qdq(cache[pages, offsets], precision)
+
+    from vllm.triton_utils import HAS_TRITON
+
+    fused = (
+        HAS_TRITON
+        and key.device.type == "npu"
+        and key.dtype == value.dtype == torch.bfloat16
+        and key.shape == value.shape
+        and key.stride() == value.stride()
+        and key.stride(-1) == 1
+        and key.shape[-1] in (64, 128, 256)
+        and key.shape[0] == metadata.num_actual_tokens
+    )
+    if fused:
+        from vllm_ascend.ops.triton.mixed_kv_decode import quantize_dequantize_kv
+
+        if plan.row_formats is None:
+            codes = []
+            for start, end, precision in plan.spans:
+                codes.extend([STORAGE_PRECISIONS.index(precision)] * (end - start))
+            plan.row_formats = torch.tensor(codes, dtype=torch.int32, device="cpu").to(key.device, non_blocking=True)
+        key, value = quantize_dequantize_kv(key, value, plan.row_formats)
+    else:
+        key, value = key.clone(), value.clone()
+        for start, end, precision in plan.spans:
+            if precision != "bf16":
+                key[start:end] = _qdq(key[start:end], precision)
+                value[start:end] = _qdq(value[start:end], precision)
+    if step.executed_formats is not None:
+        precisions = dict.fromkeys(precision for _, _, precision in plan.spans)
+        _record_attention(step, precisions, 0, converted=bool(plan.conversions))
+        step.paged_qdq_layers += 1
+        step.fused_qdq_layers += int(fused)
+    else:
+        step.attention_layers += 1
+    return key, value
 
 
 def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):

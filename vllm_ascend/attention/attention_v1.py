@@ -47,7 +47,12 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.mixed_kv import active_mixed_kv_step, forward_mixed_kv, forward_packed_warmup
+from vllm_ascend.attention.mixed_kv import (
+    active_mixed_kv_step,
+    forward_mixed_kv,
+    forward_packed_warmup,
+    prepare_paged_qdq,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -1494,7 +1499,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 or self.sinks is not None
             ):
                 raise ValueError("Mixed KV requires full causal attention with a dedicated cache.")
-            return forward_mixed_kv(self, step, query, key, value, kv_cache, attn_metadata, output)
+            if not step.paged_qdq:
+                return forward_mixed_kv(self, step, query, key, value, kv_cache, attn_metadata, output)
+            key, value = prepare_paged_qdq(self, step, key, value, kv_cache, attn_metadata)
         if self.mixed_kv_enabled and step is None and len(kv_cache) == 2 and kv_cache[0].dtype == torch.uint8:
             return forward_packed_warmup(self, query, key, value, attn_metadata, output)
 

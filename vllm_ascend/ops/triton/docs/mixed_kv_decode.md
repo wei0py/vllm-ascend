@@ -26,6 +26,10 @@ Eager single-token decode, full causal attention, fixed pages, head dimension 64
 
 The operator uses the existing fixed-page MixKV byte layout and combines its per-format torch operations into two Triton-Ascend launches. Packed pages, padding-heavy prefill and resident conversion continue through their existing implementations.
 
+## Paged QDQ control
+
+`quantize_dequantize_kv(key, value, row_formats)` takes BF16 current K/V rows and a contiguous int32 precision code per token. It returns contiguous BF16 current K/V with the same symmetric INT8/INT4 quantization applied, leaving BF16 rows unchanged. It handles both prefill and decode rows with head sizes 64, 128 and 256. Native cache writes and attention then use regular BF16 pages. This path measures the cost of repeated KV restoration while keeping the quantized values. Its page footprint is the BF16 footprint.
+
 ## Test cases
 
 ```sh
@@ -33,3 +37,5 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mixed_kv
 ```
 
 The operator test compares full cache bytes and gathered tensors against the reference across a 640-token page boundary, mixed formats, half-way rounding and a zero row in ND and HND layouts. The engine smoke verifies that every attention layer used fused preparation in the same three-format decode forward.
+
+For the paged QDQ control, run the same file with `-k fused_qdq` to check strided inputs, format ordering, tie rounding and zero handling against the reference. The engine smoke's `--paged-qdq` option checks the fused write preparation and native paging path in the same three-format decode forward.
