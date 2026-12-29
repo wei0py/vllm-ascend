@@ -5,10 +5,9 @@
 - **Function**: Quantize current BF16 K/V rows with layer-static C8 scales and scatter the INT8 codes into ND pages `[pages, block, kv_heads * head_size]`.
 - **Formula**: `code = clamp(round_even(x * inv_scale + offset), -128, 127)`. The probe uses a zero offset.
 - **Algorithm flow**:
-  1. Launch one program per current token and KV head, striding across vector cores.
-  2. Load the BF16 row, the static inverse scale and the offset.
-  3. Quantize in FP32 and store the INT8 row at `slot`.
-  4. Repeat the same scatter for V in the same launch.
+  1. Launch one program per current token, striding across vector cores.
+  2. Load every KV head of that token, plus the static inverse scale and offset.
+  3. Quantize K and V in FP32 and store both INT8 rows at `slot` in the same launch.
 - **Supported modes**: Atlas A2 and Atlas A3. Hardware verification is pending.
 
 ## Parameters

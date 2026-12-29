@@ -17,27 +17,6 @@ except ImportError:
 
 if HAS_TRITON:
 
-    @triton.jit
-    def _quantize_scatter_row(
-        row_ptr,
-        scale_ptr,
-        offset_ptr,
-        cache_ptr,
-        slot,
-        HEAD_SIZE: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
-        PAGE_STRIDE: tl.constexpr,
-        TOKEN_STRIDE: tl.constexpr,
-    ):
-        cols = tl.arange(0, HEAD_SIZE)
-        values = tl.load(row_ptr + cols).to(tl.float32)
-        scale = tl.load(scale_ptr + cols).to(tl.float32)
-        offset = tl.load(offset_ptr + cols).to(tl.float32)
-        quantized = tl.extra.cann.libdevice.nearbyint(values * scale + offset)
-        codes = tl.minimum(tl.maximum(quantized, -128.0), 127.0).to(tl.int8)
-        dest = (slot // BLOCK_SIZE) * PAGE_STRIDE + (slot % BLOCK_SIZE) * TOKEN_STRIDE + cols
-        tl.store(cache_ptr + dest, codes)
-
     @triton.jit(do_not_specialize=["num_tasks"])
     def _c8_nd_quant_scatter(
         key_ptr,
@@ -61,33 +40,32 @@ if HAS_TRITON:
         PAGE_STRIDE: tl.constexpr,
         TOKEN_STRIDE: tl.constexpr,
     ):
-        for task in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
-            token = task // HEADS
-            head = task % HEADS
+        heads = tl.arange(0, HEADS)
+        cols = tl.arange(0, HEAD_SIZE)
+        for token in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
             slot = tl.load(slots_ptr + token).to(tl.int64)
-            scale = head * SCALE_HEAD_STRIDE
-            cache_head = head * HEAD_SIZE
-            _quantize_scatter_row(
-                key_ptr + token * KEY_TOKEN_STRIDE + head * KEY_HEAD_STRIDE,
-                key_scale_ptr + scale,
-                key_offset_ptr + scale,
-                key_cache_ptr + cache_head,
-                slot,
-                HEAD_SIZE,
-                BLOCK_SIZE,
-                PAGE_STRIDE,
-                TOKEN_STRIDE,
+            dest = (slot // BLOCK_SIZE) * PAGE_STRIDE + (slot % BLOCK_SIZE) * TOKEN_STRIDE
+            scale = heads[:, None] * SCALE_HEAD_STRIDE + cols[None, :]
+            key = tl.load(
+                key_ptr + token * KEY_TOKEN_STRIDE + heads[:, None] * KEY_HEAD_STRIDE + cols[None, :]
+            ).to(tl.float32)
+            value = tl.load(
+                value_ptr + token * VALUE_TOKEN_STRIDE + heads[:, None] * VALUE_HEAD_STRIDE + cols[None, :]
+            ).to(tl.float32)
+            key_q = tl.extra.cann.libdevice.nearbyint(
+                key * tl.load(key_scale_ptr + scale).to(tl.float32) + tl.load(key_offset_ptr + scale).to(tl.float32)
             )
-            _quantize_scatter_row(
-                value_ptr + token * VALUE_TOKEN_STRIDE + head * VALUE_HEAD_STRIDE,
-                value_scale_ptr + scale,
-                value_offset_ptr + scale,
-                value_cache_ptr + cache_head,
-                slot,
-                HEAD_SIZE,
-                BLOCK_SIZE,
-                PAGE_STRIDE,
-                TOKEN_STRIDE,
+            value_q = tl.extra.cann.libdevice.nearbyint(
+                value * tl.load(value_scale_ptr + scale).to(tl.float32)
+                + tl.load(value_offset_ptr + scale).to(tl.float32)
+            )
+            tl.store(
+                key_cache_ptr + dest + heads[:, None] * HEAD_SIZE + cols[None, :],
+                tl.minimum(tl.maximum(key_q, -128.0), 127.0).to(tl.int8),
+            )
+            tl.store(
+                value_cache_ptr + dest + heads[:, None] * HEAD_SIZE + cols[None, :],
+                tl.minimum(tl.maximum(value_q, -128.0), 127.0).to(tl.int8),
             )
 
 
@@ -121,7 +99,7 @@ def quantize_write_c8_nd_pages(
     if key.shape != value.shape or key.ndim != 3:
         raise ValueError("C8 ND write expects K/V shaped [tokens, kv_heads, head_size].")
     tokens, heads, head_size = key.shape
-    if head_size not in (64, 128, 256) or key_pages.shape != value_pages.shape:
+    if heads & (heads - 1) or head_size not in (64, 128, 256) or key_pages.shape != value_pages.shape:
         raise ValueError("C8 ND write supports head sizes 64, 128 and 256 with matching K/V pages.")
     if key_pages.dtype != torch.int8 or key_pages.shape[-1] != heads * head_size:
         raise ValueError("C8 ND pages must be INT8 [pages, block, kv_heads * head_size].")
@@ -145,7 +123,7 @@ def quantize_write_c8_nd_pages(
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
     init_device_properties_triton()
-    tasks = tokens * heads
+    tasks = tokens
     _c8_nd_quant_scatter[(min(get_vectorcore_num(), max(tasks, 1)),)](
         key,
         value,

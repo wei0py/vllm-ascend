@@ -147,6 +147,7 @@ def allocate_case(args, lengths, npu):
 
     key, value = inputs(sum(lengths)), inputs(sum(lengths))
     query = torch.randn((len(lengths), args.heads, args.head_size), generator=generator, dtype=torch.bfloat16).npu()
+    query_bnsd = query.unsqueeze(2)
     # Separate synthetic calibration samples, shared for all resident tokens
     # in each channel. Timed reads use the layer-static scale representation.
     k_scale, v_scale = (
@@ -214,7 +215,7 @@ def allocate_case(args, lengths, npu):
 
     def read_int8():
         return decode_paged_c8(
-            query,
+            query_bnsd,
             *c8_pages,
             k_ascend_scale,
             v_ascend_scale,

@@ -131,7 +131,7 @@ def decode_paged_c8(
     import torch_npu
 
     output, _ = torch_npu.npu_fused_infer_attention_score(
-        query.unsqueeze(2),
+        query if query.ndim == 4 else query.unsqueeze(2),
         key_pages,
         value_pages,
         key_antiquant_scale=key_scale,
