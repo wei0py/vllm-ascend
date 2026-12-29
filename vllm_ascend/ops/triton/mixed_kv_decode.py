@@ -5,7 +5,7 @@
 
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.attention.mixed_kv import READ_TILE
+from vllm_ascend.attention.mixed_kv import GATHER_OUTPUT_SENTINEL, READ_TILE
 
 DESCRIPTOR_WIDTH = 6
 
@@ -88,13 +88,6 @@ def _restore_rows(cache_ptr, bytes_ptr, scale_ptr, rows, valid, precision, HEAD_
 
 
 @triton.jit
-def _restore_int8_tile(bytes_ptr, scale_ptr, out_ptr, row_stride, out_stride, cols):
-    scale = tl.load(scale_ptr + row_stride // 2)
-    codes = tl.load(bytes_ptr + row_stride[:, None] * 2 + cols[None, :]).to(tl.float32)
-    tl.store(out_ptr + out_stride, (codes * scale[:, None]).to(tl.bfloat16))
-
-
-@triton.jit
 def _append_current(cache_ptr, bytes_ptr, scale_ptr, row, values, precision, HEAD_SIZE: tl.constexpr):
     cols = tl.arange(0, HEAD_SIZE)
     if precision == 0:
@@ -145,8 +138,6 @@ def _gather_mixed_kv(
 ):
     token = tl.arange(0, TILE)
     cols = tl.arange(0, HEAD_SIZE)
-    row_stride = token * CACHE_TOKEN_STRIDE
-    out_stride = (token * HEADS * HEAD_SIZE)[:, None] + cols[None, :]
     for task in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
         tile = task // HEADS
         head = task % HEADS
@@ -163,35 +154,18 @@ def _gather_mixed_kv(
             current = tl.load(descriptor + 5)
         else:
             current = -1
-        # TILE divides the cache page, so the tile needs one block ID.
+        # Each descriptor stays within one cache page. Share its block lookup
+        # across 16-row masked transfers, including in the wide INT8 path.
         page = tl.load(table_ptr + request * TABLE_STRIDE + start // BLOCK_SIZE).to(tl.int64)
-        if WIDE_INT8 and (length == TILE) and (current < 0):
-            # Keep 64-bit page offsets scalar and omit masks for full history tiles.
-            row_start = page * CACHE_PAGE_STRIDE + start % BLOCK_SIZE * CACHE_TOKEN_STRIDE + head * CACHE_HEAD_STRIDE
-            dest_start = (out_start * HEADS + head) * HEAD_SIZE
-            _restore_int8_tile(
-                key_bytes_ptr + row_start * 2,
-                key_scale_ptr + row_start // 2,
-                keys_out_ptr + dest_start,
-                row_stride,
-                out_stride,
-                cols,
-            )
-            _restore_int8_tile(
-                value_bytes_ptr + row_start * 2,
-                value_scale_ptr + row_start // 2,
-                values_out_ptr + dest_start,
-                row_stride,
-                out_stride,
-                cols,
-            )
-        else:
-            valid = token < length
+        transfer_end = length if WIDE_INT8 else TILE
+        for offset in range(0, transfer_end, TILE):
+            tile_token = token + offset
+            valid = tile_token < length
             if WRITE_CURRENT:
-                valid = valid & (token != current)
-            row = page * CACHE_PAGE_STRIDE + (start % BLOCK_SIZE + token) * CACHE_TOKEN_STRIDE
+                valid = valid & (tile_token != current)
+            row = page * CACHE_PAGE_STRIDE + (start % BLOCK_SIZE + tile_token) * CACHE_TOKEN_STRIDE
             row += head * CACHE_HEAD_STRIDE
-            dest = ((out_start + token) * HEADS + head)[:, None] * HEAD_SIZE + cols[None, :]
+            dest = ((out_start + tile_token) * HEADS + head)[:, None] * HEAD_SIZE + cols[None, :]
             keys = _restore_rows(key_cache_ptr, key_bytes_ptr, key_scale_ptr, row, valid, precision, HEAD_SIZE)
             tl.store(keys_out_ptr + dest, keys, valid[:, None])
             values = _restore_rows(value_cache_ptr, value_bytes_ptr, value_scale_ptr, row, valid, precision, HEAD_SIZE)
@@ -231,7 +205,16 @@ def _gather_mixed_kv(
 
 
 def gather_decode_kv(
-    caches, quantized_views, table, descriptors, kv_tokens, *, current_kv=None, slots=None, tile_size=READ_TILE
+    caches,
+    quantized_views,
+    table,
+    descriptors,
+    kv_tokens,
+    *,
+    current_kv=None,
+    slots=None,
+    tile_size=READ_TILE,
+    poison_output=False,
 ):
     """Gather fixed pages into BF16 TND, optionally appending the current K/V rows."""
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
@@ -239,8 +222,10 @@ def gather_decode_kv(
     key_cache, value_cache = caches
     heads, head_size = key_cache.shape[2:]
     output_shape = (kv_tokens, heads, head_size)
-    keys = key_cache.new_empty(output_shape)
-    values = value_cache.new_empty(output_shape)
+    if poison_output:
+        keys, values = (cache.new_full(output_shape, GATHER_OUTPUT_SENTINEL) for cache in caches)
+    else:
+        keys, values = (cache.new_empty(output_shape) for cache in caches)
     write_current = current_kv is not None
     key, value = current_kv if write_current else (None, None)
     input_strides = key.stride()[:2] if key is not None else (0, 0)
@@ -263,7 +248,7 @@ def gather_decode_kv(
         key_cache.shape[1],
         table.stride(0),
         *key_cache.stride()[:3],
-        tile_size,
+        READ_TILE,
         DESCRIPTOR_WIDTH,
         tile_size > READ_TILE,
         write_current,

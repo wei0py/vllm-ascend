@@ -13,6 +13,7 @@ import torch
 from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, units_for_precision
 
 READ_TILE = 16
+GATHER_OUTPUT_SENTINEL = 12352.0
 
 
 @dataclass
@@ -485,7 +486,7 @@ def _fused_decode_tile_size(step: MixedKVStep, block_size: int, head_size: int) 
         and len(step.request_ids) >= 8
         and all(step.formats[request] == ("int8", False) for request in step.request_ids)
     ):
-        # Bound vector working storage while doubling the tile for 256-wide heads.
+        # Bound the work per descriptor while grouping more rows for smaller heads.
         tile_size = min(64, 8192 // head_size)
         if block_size % tile_size == 0:
             return tile_size
@@ -525,10 +526,15 @@ def _verify_fused_gather(step, metadata, caches, outputs, block_size, plan):
                 expected = cache[pages, offsets]
             else:
                 expected = read_quantized(cache, pages, offsets, precision)
-            if not torch.equal(output[start:end].view(torch.int16), expected.view(torch.int16)):
+            actual = output[start:end].view(torch.int16)
+            expected_bits = expected.view(torch.int16)
+            if not torch.equal(actual, expected_bits):
+                mismatches = actual != expected_bits
+                retained = (mismatches & (output[start:end] == GATHER_OUTPUT_SENTINEL)).sum().item()
                 raise RuntimeError(
                     f"Fused MixKV {name} differs from the reference before FIA "
-                    f"(request row {row}, {precision}, {length} KV tokens)."
+                    f"(request row {row}, {precision}, {length} KV tokens, "
+                    f"{retained} mismatched elements equal to the output sentinel)."
                 )
         start = end
 
@@ -676,6 +682,7 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
                 current_kv=(key, value) if step.fuse_decode_kv_write else None,
                 slots=metadata.slot_mapping if step.fuse_decode_kv_write else None,
                 tile_size=fused.tile_size,
+                poison_output=step.verify_fused_decode_kv,
             )
             if step.verify_fused_decode_kv:
                 if step.fuse_decode_kv_write:

@@ -216,9 +216,10 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
     baseline_caches = tuple(cache.clone() for cache in caches)
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
 
-    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots, tile_size):
+    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots, tile_size, poison_output):
         assert (current_kv is not None) == fuse_write
         assert tile_size == 16
+        assert poison_output == verify
         tiles = descriptors.tolist()
         if fuse_write:
             for request, _, _, _, code, current in tiles:
@@ -247,7 +248,7 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
                 parts.append(part)
             outputs.append(torch.cat(parts))
         if corrupt == "gather":
-            outputs[1][0].fill_(123)
+            outputs[1][0].fill_(mixed_kv.GATHER_OUTPUT_SENTINEL)
         return outputs
 
     fake_triton = SimpleNamespace(gather_decode_kv=gather)
@@ -271,7 +272,10 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
     ):
         if corrupt:
             error = "V write differs" if corrupt == "write" else "V differs"
-            with pytest.raises(RuntimeError, match=f"Fused MixKV {error} from the reference before FIA"):
+            message = f"Fused MixKV {error} from the reference before FIA"
+            if corrupt == "gather":
+                message += r".*8 mismatched elements equal to the output sentinel"
+            with pytest.raises(RuntimeError, match=message):
                 forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
             attention.assert_not_called()
             assert step.verified_fused_kv_layers == 0

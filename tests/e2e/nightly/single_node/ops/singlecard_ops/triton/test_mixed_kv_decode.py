@@ -27,22 +27,30 @@ from vllm_ascend.ops.triton.mixed_kv_decode import gather_decode_kv, quantize_de
 )
 @pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("fuse_write", [False, True])
-@pytest.mark.parametrize("wide_int8", [False, True])
+@pytest.mark.parametrize(("batch_size", "tile_size"), [(4, READ_TILE), (16, READ_TILE), (16, 32)])
 @torch.inference_mode()
-def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, wide_int8):
+def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, batch_size, tile_size):
     # Qwen3.5-4B cache geometry. Exercise a partial tile, a page boundary,
     # non-monotonic page IDs, and different quantization in the same launch.
     block_size = 640
     heads, head_size = 4, 256
-    tile_size = 32 if wide_int8 else READ_TILE
-    lengths = [block_size + 2, tile_size, tile_size * 2 + 1, 1]
-    formats = ("int8",) * len(lengths) if wide_int8 else ("int8", "bf16", "int4", "int4")
-    ids = ("eight", "high", "four", "zero")
+    if batch_size == 16:
+        # Match the 910B c16 failure geometry, with one request crossing a page.
+        lengths = [257 + 8 * row for row in range(batch_size)]
+        lengths[3] = 282
+        lengths[-1] = block_size + 1
+        formats = ("int8",) * batch_size
+        table = torch.zeros((batch_size, 2), dtype=torch.int32)
+        table[:, 0] = torch.arange(batch_size, 0, -1)
+    else:
+        lengths = [block_size + 2, tile_size, tile_size * 2 + 1, 1]
+        formats = ("int8", "bf16", "int4", "int4")
+        table = torch.tensor([[4, 1], [3, 0], [2, 0], [5, 0]], dtype=torch.int32)
+    ids = tuple(str(row) for row in range(batch_size))
     choices = dict(zip(ids, ((fmt, False) for fmt in formats), strict=True))
-    table = torch.tensor([[4, 1], [3, 0], [2, 0], [5, 0]], dtype=torch.int32)
-    slots = torch.tensor(
-        [block_size + 1, 3 * block_size + tile_size - 1, 2 * block_size + tile_size * 2, 5 * block_size]
-    )
+    last_positions = torch.tensor(lengths) - 1
+    slots = table[torch.arange(batch_size), last_positions // block_size].long() * block_size
+    slots += last_positions % block_size
     metadata = SimpleNamespace(
         block_tables=table.npu(),
         slot_mapping=slots.npu(),
@@ -53,8 +61,12 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, wide_int8):
     assert plan is not None
 
     generator = torch.Generator().manual_seed(47)
-    shape = (6, heads, block_size, head_size) if hnd else (6, block_size, heads, head_size)
-    inputs = torch.randint(-12, 13, (2, len(ids), heads, head_size), generator=generator).to(torch.bfloat16) / 2
+    pages = table.max().item() + 1
+    shape = (pages, heads, block_size, head_size) if hnd else (pages, block_size, heads, head_size)
+    input_backing = torch.randint(-12, 13, (2, batch_size * 2, heads, head_size), generator=generator).to(
+        torch.bfloat16
+    )
+    inputs = input_backing[:, ::2].div_(2)
     # An exactly representable scale gives deterministic half-way cases in
     # both quantizers; the last request tests the zero-row scale floor.
     inputs[:, 0, :, 0] = 127
@@ -97,7 +109,7 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, wide_int8):
         expected_outputs.append(torch.cat([per_request[row] for row in plan.request_order]))
         expected_caches.append(cache.view(torch.uint8))
 
-    device_inputs = tuple(inputs.npu().unbind(0))
+    device_inputs = tuple(input_backing.npu()[:, ::2].unbind(0))
     if not fuse_write:
         _write_fused_decode(*device_inputs, device_caches, plan)
     actual_outputs = gather_decode_kv(
@@ -109,6 +121,7 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, wide_int8):
         current_kv=device_inputs if fuse_write else None,
         slots=metadata.slot_mapping if fuse_write else None,
         tile_size=tile_size,
+        poison_output=True,
     )
     for actual, expected in zip(actual_outputs, expected_outputs, strict=True):
         assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))
