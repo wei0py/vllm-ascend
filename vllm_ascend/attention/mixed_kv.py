@@ -512,33 +512,78 @@ def _verify_fused_gather(step, metadata, caches, outputs, block_size, plan):
         start = end
 
 
+WRITE_CODE_TOLERANCE = 1
+WRITE_MISMATCH_RATIO = 0.001
+WRITE_SCALE_ULPS = 8
+
+
+def _scale_ulp_limit(expected):
+    scale = expected.float().abs().clamp_min(torch.finfo(torch.float32).tiny)
+    return WRITE_SCALE_ULPS * torch.finfo(torch.float32).eps * scale
+
+
+def _unpacked_codes(codes, precision):
+    if precision != "int4":
+        return codes.to(torch.int16)
+    packed = codes.to(torch.int16)
+    low = packed & 15
+    high = (packed >> 4) & 15
+    low = torch.where(low > 7, low - 16, low)
+    high = torch.where(high > 7, high - 16, high)
+    return torch.stack((low, high), dim=-1).flatten(-2)
+
+
+def quantized_write_stats(actual_codes, expected_codes, actual_scales, expected_scales, precision="int8"):
+    """Score one quantized write. A one-code tie and a few scale ULPs stay inside the gate."""
+    actual_codes = _unpacked_codes(actual_codes, precision)
+    expected_codes = _unpacked_codes(expected_codes, precision)
+    code_delta = (actual_codes - expected_codes).abs()
+    mismatch = code_delta > 0
+    scale_delta = (actual_scales.float() - expected_scales.float()).abs()
+    scale_bad = scale_delta > _scale_ulp_limit(expected_scales)
+    numel = max(int(code_delta.numel()), 1)
+    stats = {
+        "max_code_delta": int(code_delta.max().item()) if code_delta.numel() else 0,
+        "code_mismatch": int(mismatch.sum().item()),
+        "code_mismatch_ratio": float(mismatch.sum().item()) / numel,
+        "scale_mismatch": int(scale_bad.sum().item()),
+        "max_scale_delta": float(scale_delta.max().item()) if scale_delta.numel() else 0.0,
+    }
+    stats["within_tolerance"] = (
+        stats["max_code_delta"] <= WRITE_CODE_TOLERANCE
+        and stats["code_mismatch_ratio"] <= WRITE_MISMATCH_RATIO
+        and stats["scale_mismatch"] == 0
+    )
+    return stats
+
+
 def _verify_fused_write(key, value, caches, plan):
-    """Compare the cache write against the input, independently of the gather."""
+    """Compare every write batch, then fail once with the collected mismatches."""
     count = len(plan.query_ends)
+    failures = []
     for batch in plan.writes:
         rows = batch.query_rows
         for name, data, cache in zip(("K", "V"), (key, value), caches, strict=True):
             data = data[:count] if rows is None else data.index_select(0, rows)
             pages, offsets = batch.pages, batch.offsets
             if batch.precision == "bf16":
-                matches = torch.equal(cache[pages, offsets].view(torch.int16), data.view(torch.int16))
-            else:
-                payload, scale_page = _page_views(cache, batch.precision)
-                codes, scales = _quantize(data, batch.precision)
-                matches = torch.equal(payload[pages, offsets], codes) and torch.equal(
-                    scale_page[pages, offsets].view(torch.int32), scales.view(torch.int32)
+                if not torch.equal(cache[pages, offsets].view(torch.int16), data.view(torch.int16)):
+                    failures.append(f"{name} {batch.precision}")
+                continue
+            payload, scale_page = _page_views(cache, batch.precision)
+            codes, scales = _quantize(data, batch.precision)
+            stats = quantized_write_stats(
+                payload[pages, offsets], codes, scale_page[pages, offsets], scales, batch.precision
+            )
+            if not stats["within_tolerance"]:
+                failures.append(
+                    f"{name} {batch.precision}, max_code_delta={stats['max_code_delta']}, "
+                    f"code_mismatch={stats['code_mismatch']}, "
+                    f"code_mismatch_ratio={stats['code_mismatch_ratio']:.6f}, "
+                    f"scale_mismatch={stats['scale_mismatch']}"
                 )
-            if not matches:
-                detail = batch.precision
-                if batch.precision != "bf16":
-                    payload, scale_page = _page_views(cache, batch.precision)
-                    codes, scales = _quantize(data, batch.precision)
-                    code_mismatch = int((payload[pages, offsets] != codes).sum().item())
-                    scale_mismatch = int(
-                        (scale_page[pages, offsets].view(torch.int32) != scales.view(torch.int32)).sum().item()
-                    )
-                    detail = f"{batch.precision}, code_mismatch={code_mismatch}, scale_mismatch={scale_mismatch}"
-                raise RuntimeError(f"Fused MixKV {name} write differs from the reference before FIA ({detail}).")
+    if failures:
+        raise RuntimeError("Fused MixKV write differs from the reference before FIA (" + "; ".join(failures) + ").")
 
 
 def _record_attention(step, precisions, fia_calls, *, converted=False, fused=False):

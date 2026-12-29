@@ -183,3 +183,17 @@ def test_mixed_kv_append_probe_dry_run():
     assert "gather_only" in mixed["cost_split"]
     assert "fused_gather_write" in mixed["cost_split"]
     assert "fia_after_fused" in mixed["cost_split"]
+    assert mixed["read_tile"] == 32
+
+
+def test_quantized_write_gate_allows_one_code_and_rejects_two():
+    from vllm_ascend.attention.mixed_kv import quantized_write_stats
+
+    expected = torch.zeros(1000, dtype=torch.int8)
+    actual = expected.clone()
+    actual[0] = 1
+    scales = torch.ones(8, 1)
+    stats = quantized_write_stats(actual, expected, scales, scales)
+    assert stats["within_tolerance"] is True
+    actual[0] = 2
+    assert quantized_write_stats(actual, expected, scales, scales)["within_tolerance"] is False

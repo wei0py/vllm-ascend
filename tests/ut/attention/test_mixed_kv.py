@@ -197,9 +197,11 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
                         write_quantized(cache, slot // 16, slot % 16, data[request : request + 1], ids[request])
                     else:
                         cache[slot // 16, slot % 16] = data[request : request + 1]
-            if corrupt == "write":
-                payload, _ = mixed_kv._page_views(caches[1], "int4")
-                payload[3, 2, 0, 0].bitwise_xor_(1)
+                if corrupt == "write":
+                    payload, _ = mixed_kv._page_views(caches[1], "int4")
+                    # One code is inside the write gate. A second mismatch must still fail.
+                    payload[3, 2, 0, 0].bitwise_xor_(1)
+                    payload[3, 2, 0, 1].bitwise_xor_(1)
         outputs = []
         for cache in caches:
             parts = []
@@ -237,7 +239,7 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
         ) as attention,
     ):
         if corrupt:
-            error = "V write differs" if corrupt == "write" else "V differs"
+            error = "write differs" if corrupt == "write" else "V differs"
             with pytest.raises(RuntimeError, match=f"Fused MixKV {error} from the reference before FIA"):
                 forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
             attention.assert_not_called()

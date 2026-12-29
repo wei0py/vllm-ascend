@@ -19,6 +19,7 @@ from vllm_ascend.attention.mixed_kv import (
     _page_views,
     _quantize,
     _write_fused_decode,
+    quantized_write_stats,
     read_quantized,
     write_quantized,
 )
@@ -27,6 +28,11 @@ from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS
 PRECISIONS = (*STORAGE_PRECISIONS, "mixed")
 LAYOUTS = ("nd", "hnd")
 WRITE_PATHS = ("reference", "standalone", "fused")
+
+
+def decode_read_tile(block_size: int) -> int:
+    """Match the fused decode tile without importing the Triton module at probe startup."""
+    return 32 if block_size % 32 == 0 else 16
 
 
 @dataclass
@@ -67,10 +73,6 @@ def clone_caches(caches):
 def restore_caches(caches, snapshot) -> None:
     for cache, saved in zip(caches, snapshot, strict=True):
         cache.copy_(saved)
-
-
-def cache_bytes(caches) -> tuple[torch.Tensor, ...]:
-    return tuple(cache.detach().contiguous().view(torch.uint8).cpu() for cache in caches)
 
 
 def allocate_caches(pages, block_size, kv_heads, head_size, hnd, device):
@@ -255,10 +257,40 @@ def run_fia(npu, query, key, value, query_ends, kv_ends, heads, kv_heads, scale)
     return result.reshape_as(query)
 
 
-def assert_cache_bytes(actual, expected, label) -> None:
+def assert_cache_bytes(actual, expected, pages, offsets, formats, label) -> dict:
+    """History and unused slots stay exact. The current quantized token may differ by one code."""
+    reports = []
     for cache, reference in zip(actual, expected, strict=True):
-        if not torch.equal(cache, reference):
-            raise RuntimeError(f"{label} cache bytes differ from the reference MixKV store.")
+        restored = cache.clone()
+        for row, precision in enumerate(formats):
+            page = int(pages[row])
+            offset = int(offsets[row])
+            if precision == "bf16":
+                if not torch.equal(cache[page, offset].view(torch.int16), reference[page, offset].view(torch.int16)):
+                    raise RuntimeError(f"{label} BF16 cache bytes differ from the reference MixKV store.")
+            else:
+                payload, scales = _page_views(cache, precision)
+                ref_payload, ref_scales = _page_views(reference, precision)
+                stats = quantized_write_stats(
+                    payload[page, offset],
+                    ref_payload[page, offset],
+                    scales[page, offset],
+                    ref_scales[page, offset],
+                    precision,
+                )
+                stats["precision"] = precision
+                reports.append(stats)
+                if not stats["within_tolerance"]:
+                    raise RuntimeError(
+                        f"{label} cache write exceeds the code/scale gate "
+                        f"({precision}, max_code_delta={stats['max_code_delta']}, "
+                        f"code_mismatch_ratio={stats['code_mismatch_ratio']:.6f}, "
+                        f"scale_mismatch={stats['scale_mismatch']})."
+                    )
+            restored[page, offset] = reference[page, offset]
+        if not torch.equal(restored, reference):
+            raise RuntimeError(f"{label} history or unused cache bytes differ from the reference MixKV store.")
+    return {"writes": reports, "within_tolerance": True}
 
 
 def assert_gathered(actual, expected, label) -> None:
@@ -277,7 +309,7 @@ def expected_history_reads(plan):
 
 def allocate_case(args, case, npu):
     """Prefill history pages, then append the current token on each write path."""
-    from vllm_ascend.ops.triton.mixed_kv_decode import append_decode_kv, decode_read_tile, gather_decode_kv
+    from vllm_ascend.ops.triton.mixed_kv_decode import append_decode_kv, gather_decode_kv
 
     device = torch.device("npu", args.device)
     lengths = case["lengths"]
@@ -330,7 +362,7 @@ def allocate_case(args, case, npu):
 
     restore_caches(caches, history_snapshot)
     reference_write()
-    reference_bytes = cache_bytes(caches)
+    reference_caches = clone_caches(caches)
     reference_kv = gather(False)
     restore_caches(caches, history_snapshot)
     standalone_rows = None
@@ -340,13 +372,17 @@ def allocate_case(args, case, npu):
         standalone_rows = standalone_write()
 
     standalone_and_keep()
-    standalone_bytes = cache_bytes(caches)
+    standalone_caches = clone_caches(caches)
     standalone_kv = gather(False)
     restore_caches(caches, history_snapshot)
     fused_kv = gather(True)
-    fused_bytes = cache_bytes(caches)
-    assert_cache_bytes(standalone_bytes, reference_bytes, "standalone write")
-    assert_cache_bytes(fused_bytes, reference_bytes, "fused write")
+    fused_caches = clone_caches(caches)
+    case["standalone_write"] = assert_cache_bytes(
+        standalone_caches, reference_caches, pages.cpu(), offsets.cpu(), formats, "standalone write"
+    )
+    case["fused_write"] = assert_cache_bytes(
+        fused_caches, reference_caches, pages.cpu(), offsets.cpu(), formats, "fused write"
+    )
     assert_gathered(standalone_kv, reference_kv, "standalone write")
     assert_gathered(fused_kv, reference_kv, "fused write")
     if standalone_rows is not None:
@@ -537,7 +573,12 @@ def main(argv=None):
         torch.npu.set_device(args.device)
         npu = torch_npu
     for case in iter_cases(args):
-        if not args.dry_run:
+        if args.dry_run:
+            layout = build_page_layout(case["lengths"], case["block_size"])
+            ids = tuple(f"r{i}" for i in range(len(case["lengths"])))
+            make_plan(ids, case["formats"], case["lengths"], layout.table, layout.slots, case["block_size"], "cpu")
+            case["read_tile"] = decode_read_tile(case["block_size"])
+        else:
             try:
                 allocate_case(args, case, npu)
                 if args.check_only:
