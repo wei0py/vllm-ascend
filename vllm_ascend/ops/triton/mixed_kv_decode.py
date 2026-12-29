@@ -5,15 +5,18 @@
 
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.attention.mixed_kv import READ_TILE
+
 DESCRIPTOR_WIDTH = 6
-READ_TILE = 16
 
 
 @triton.jit
 def _quantize_row(values, precision):
     limit = tl.where(precision == 1, 127.0, 7.0)
+    inv_limit = tl.where(precision == 1, 1.0 / 127.0, 1.0 / 7.0)
     data = values.to(tl.float32)
-    scale = tl.maximum(tl.div_rn(tl.max(tl.abs(data), 0), limit), 1.1754943508222875e-38)
+    # The scale must match the reference cache bytes, including at code rounding ties.
+    scale = tl.maximum(tl.max(tl.abs(data), 0) * inv_limit, 1.1754943508222875e-38)
     quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(data, scale))
     return tl.minimum(tl.maximum(quantized, -limit), limit), scale
 
@@ -85,6 +88,13 @@ def _restore_rows(cache_ptr, bytes_ptr, scale_ptr, rows, valid, precision, HEAD_
 
 
 @triton.jit
+def _restore_int8_tile(bytes_ptr, scale_ptr, out_ptr, row_stride, out_stride, cols):
+    scale = tl.load(scale_ptr + row_stride // 2)
+    codes = tl.load(bytes_ptr + row_stride[:, None] * 2 + cols[None, :]).to(tl.float32)
+    tl.store(out_ptr + out_stride, (codes * scale[:, None]).to(tl.bfloat16))
+
+
+@triton.jit
 def _append_current(cache_ptr, bytes_ptr, scale_ptr, row, values, precision, HEAD_SIZE: tl.constexpr):
     cols = tl.arange(0, HEAD_SIZE)
     if precision == 0:
@@ -128,33 +138,64 @@ def _gather_mixed_kv(
     CACHE_HEAD_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
     DESC_WIDTH: tl.constexpr,
+    WIDE_INT8: tl.constexpr,
     WRITE_CURRENT: tl.constexpr,
     INPUT_TOKEN_STRIDE: tl.constexpr,
     INPUT_HEAD_STRIDE: tl.constexpr,
 ):
     token = tl.arange(0, TILE)
     cols = tl.arange(0, HEAD_SIZE)
+    row_stride = token * CACHE_TOKEN_STRIDE
+    out_stride = (token * HEADS * HEAD_SIZE)[:, None] + cols[None, :]
     for task in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
         tile = task // HEADS
         head = task % HEADS
         descriptor = descriptors_ptr + tile * DESC_WIDTH
         request = tl.load(descriptor)
         start = tl.load(descriptor + 1)
-        valid = token < tl.load(descriptor + 2)
+        length = tl.load(descriptor + 2)
         out_start = tl.load(descriptor + 3).to(tl.int64)
-        precision = tl.load(descriptor + 4)
+        if WIDE_INT8:
+            precision = 1
+        else:
+            precision = tl.load(descriptor + 4)
         if WRITE_CURRENT:
             current = tl.load(descriptor + 5)
-            valid = valid & (token != current)
-        # READ_TILE divides the cache page, so the tile needs one block ID.
+        else:
+            current = -1
+        # TILE divides the cache page, so the tile needs one block ID.
         page = tl.load(table_ptr + request * TABLE_STRIDE + start // BLOCK_SIZE).to(tl.int64)
-        row = page * CACHE_PAGE_STRIDE + (start % BLOCK_SIZE + token) * CACHE_TOKEN_STRIDE
-        row += head * CACHE_HEAD_STRIDE
-        dest = ((out_start + token) * HEADS + head)[:, None] * HEAD_SIZE + cols[None, :]
-        keys = _restore_rows(key_cache_ptr, key_bytes_ptr, key_scale_ptr, row, valid, precision, HEAD_SIZE)
-        tl.store(keys_out_ptr + dest, keys, valid[:, None])
-        values = _restore_rows(value_cache_ptr, value_bytes_ptr, value_scale_ptr, row, valid, precision, HEAD_SIZE)
-        tl.store(values_out_ptr + dest, values, valid[:, None])
+        if WIDE_INT8 and (length == TILE) and (current < 0):
+            # Keep 64-bit page offsets scalar and omit masks for full history tiles.
+            row_start = page * CACHE_PAGE_STRIDE + start % BLOCK_SIZE * CACHE_TOKEN_STRIDE + head * CACHE_HEAD_STRIDE
+            dest_start = (out_start * HEADS + head) * HEAD_SIZE
+            _restore_int8_tile(
+                key_bytes_ptr + row_start * 2,
+                key_scale_ptr + row_start // 2,
+                keys_out_ptr + dest_start,
+                row_stride,
+                out_stride,
+                cols,
+            )
+            _restore_int8_tile(
+                value_bytes_ptr + row_start * 2,
+                value_scale_ptr + row_start // 2,
+                values_out_ptr + dest_start,
+                row_stride,
+                out_stride,
+                cols,
+            )
+        else:
+            valid = token < length
+            if WRITE_CURRENT:
+                valid = valid & (token != current)
+            row = page * CACHE_PAGE_STRIDE + (start % BLOCK_SIZE + token) * CACHE_TOKEN_STRIDE
+            row += head * CACHE_HEAD_STRIDE
+            dest = ((out_start + token) * HEADS + head)[:, None] * HEAD_SIZE + cols[None, :]
+            keys = _restore_rows(key_cache_ptr, key_bytes_ptr, key_scale_ptr, row, valid, precision, HEAD_SIZE)
+            tl.store(keys_out_ptr + dest, keys, valid[:, None])
+            values = _restore_rows(value_cache_ptr, value_bytes_ptr, value_scale_ptr, row, valid, precision, HEAD_SIZE)
+            tl.store(values_out_ptr + dest, values, valid[:, None])
         if WRITE_CURRENT:
             if current >= 0:
                 # Each request/head has exactly one writer. Exclude this row
@@ -189,7 +230,9 @@ def _gather_mixed_kv(
                 tl.store(values_out_ptr + current_dest, new_value)
 
 
-def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens, *, current_kv=None, slots=None):
+def gather_decode_kv(
+    caches, quantized_views, table, descriptors, kv_tokens, *, current_kv=None, slots=None, tile_size=READ_TILE
+):
     """Gather fixed pages into BF16 TND, optionally appending the current K/V rows."""
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
@@ -220,8 +263,9 @@ def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens, *, 
         key_cache.shape[1],
         table.stride(0),
         *key_cache.stride()[:3],
-        READ_TILE,
+        tile_size,
         DESCRIPTOR_WIDTH,
+        tile_size > READ_TILE,
         write_current,
         *input_strides,
     )

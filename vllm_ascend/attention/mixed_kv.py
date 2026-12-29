@@ -12,6 +12,8 @@ import torch
 
 from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, units_for_precision
 
+READ_TILE = 16
+
 
 @dataclass
 class FormatBatch:
@@ -60,6 +62,7 @@ class FusedDecodePlan:
     kv_ends: list[int]
     precisions: tuple[str, ...]
     writes: list[DecodeWriteBatch]
+    tile_size: int
 
 
 @dataclass
@@ -84,9 +87,11 @@ class MixedKVStep:
     fia_calls: int = 0
     fuse_decode_kv: bool = False
     fuse_decode_kv_write: bool = False
+    fuse_decode_int8_wide: bool = False
     fused_decode_plans: dict[tuple[int, int], FusedDecodePlan | None] = field(default_factory=dict)
     fused_kv_layers: int = 0
     fused_kv_write_layers: int = 0
+    fused_kv_int8_wide_layers: int = 0
     verify_fused_decode_kv: bool = False
     verified_fused_kv_layers: int = 0
     paged_qdq: bool = False
@@ -116,7 +121,8 @@ def _page_views(cache: torch.Tensor, precision: str) -> tuple[torch.Tensor, torc
 def _quantize(data: torch.Tensor, precision: str) -> tuple[torch.Tensor, torch.Tensor]:
     limit = 7 if precision == "int4" else 127
     data = data.float()
-    scale = (data.abs().amax(dim=-1, keepdim=True) / limit).clamp_min(torch.finfo(torch.float32).tiny)
+    # Match the fused kernel and Ascend scalar division's FP32 reciprocal multiply.
+    scale = (data.abs().amax(dim=-1, keepdim=True) * (1.0 / limit)).clamp_min(torch.finfo(torch.float32).tiny)
     quantized = (data / scale).round().clamp(-limit, limit)
     if precision == "int4":
         values = quantized.int()
@@ -468,7 +474,22 @@ def _make_fused_decode_plan(step, metadata, block_size, tile_size) -> FusedDecod
         metadata.block_tables.device, non_blocking=True
     )
     row_order = None if request_order == list(range(count)) else _indices(request_order, slots)
-    return FusedDecodePlan(descriptors, request_order, row_order, query_ends, kv_ends, tuple(precisions), writes)
+    return FusedDecodePlan(
+        descriptors, request_order, row_order, query_ends, kv_ends, tuple(precisions), writes, tile_size
+    )
+
+
+def _fused_decode_tile_size(step: MixedKVStep, block_size: int, head_size: int) -> int:
+    if (
+        step.fuse_decode_int8_wide
+        and len(step.request_ids) >= 8
+        and all(step.formats[request] == ("int8", False) for request in step.request_ids)
+    ):
+        # Bound vector working storage while doubling the tile for 256-wide heads.
+        tile_size = min(64, 8192 // head_size)
+        if block_size % tile_size == 0:
+            return tile_size
+    return READ_TILE
 
 
 def _write_fused_decode(key, value, caches, plan):
@@ -637,10 +658,11 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         and len(step.decode_request_ids) == len(step.request_ids)
         and _fused_decode_layout(key, value, caches, metadata)
     ):
-        from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv
+        from vllm_ascend.ops.triton.mixed_kv_decode import gather_decode_kv
 
         if plan_key not in step.fused_decode_plans:
-            step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, READ_TILE)
+            tile_size = _fused_decode_tile_size(step, block_size, key.shape[-1])
+            step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, tile_size)
         if (fused := step.fused_decode_plans[plan_key]) is not None:
             count = len(fused.query_ends)
             if not step.fuse_decode_kv_write:
@@ -653,6 +675,7 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
                 fused.kv_ends[-1],
                 current_kv=(key, value) if step.fuse_decode_kv_write else None,
                 slots=metadata.slot_mapping if step.fuse_decode_kv_write else None,
+                tile_size=fused.tile_size,
             )
             if step.verify_fused_decode_kv:
                 if step.fuse_decode_kv_write:
@@ -668,6 +691,7 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
                 output.index_copy_(0, rows, result)
             if step.executed_formats is not None:
                 step.fused_kv_write_layers += int(step.fuse_decode_kv_write)
+                step.fused_kv_int8_wide_layers += int(fused.tile_size > READ_TILE)
             _record_attention(step, fused.precisions, 1, fused=True)
             return output
     if plan_key not in step.plans:

@@ -10,12 +10,44 @@ import torch
 from vllm_ascend.attention import mixed_kv
 from vllm_ascend.attention.mixed_kv import (
     MixedKVStep,
+    _fused_decode_tile_size,
     _make_fused_decode_plan,
     forward_mixed_kv,
     prepare_paged_qdq,
     read_quantized,
     write_quantized,
 )
+
+
+@pytest.mark.parametrize(("precision", "scale_bits"), [("int8", 1039196611), ("int4", 1074303562)])
+def test_quantization_scale_uses_fp32_reciprocal_multiply(precision, scale_bits):
+    # INT8 uses the scale bits observed on 910B for this maximum. INT4 also
+    # distinguishes reciprocal multiplication from correctly rounded division.
+    rows = torch.tensor([[14.9375, 7.46875, -7.46875, 0]], dtype=torch.bfloat16)
+    _, scale = mixed_kv._quantize(rows, precision)
+    assert scale.view(torch.int32).item() == scale_bits
+
+
+@pytest.mark.parametrize(
+    ("enabled", "count", "last_format", "block_size", "head_size", "expected"),
+    [
+        (True, 16, ("int8", False), 640, 256, 32),
+        (True, 16, ("int8", False), 640, 128, 64),
+        (False, 16, ("int8", False), 640, 256, 16),
+        (True, 4, ("int8", False), 640, 256, 16),
+        (True, 16, ("int8", True), 640, 256, 16),
+        (True, 16, ("bf16", False), 640, 256, 16),
+        (True, 16, ("int8", False), 48, 256, 16),
+    ],
+)
+def test_wide_decode_tile_requires_large_uniform_int8_batch(
+    enabled, count, last_format, block_size, head_size, expected
+):
+    ids = tuple(str(row) for row in range(count))
+    formats = dict.fromkeys(ids, ("int8", False))
+    formats[ids[-1]] = last_format
+    step = MixedKVStep(ids, formats, ids, fuse_decode_int8_wide=enabled)
+    assert _fused_decode_tile_size(step, block_size, head_size) == expected
 
 
 def test_fused_decode_plan_matches_reference_order_and_skips_conversion():
@@ -184,8 +216,9 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
     baseline_caches = tuple(cache.clone() for cache in caches)
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
 
-    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots):
+    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots, tile_size):
         assert (current_kv is not None) == fuse_write
+        assert tile_size == 16
         tiles = descriptors.tolist()
         if fuse_write:
             for request, _, _, _, code, current in tiles:
@@ -217,7 +250,7 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
             outputs[1][0].fill_(123)
         return outputs
 
-    fake_triton = SimpleNamespace(READ_TILE=16, gather_decode_kv=gather)
+    fake_triton = SimpleNamespace(gather_decode_kv=gather)
     with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
         baseline = MixedKVStep(ids, params, ids, optimize_decode=True)
         expected = forward_mixed_kv(

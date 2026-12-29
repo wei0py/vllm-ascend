@@ -8,6 +8,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.mixed_kv import (
+    READ_TILE,
     MixedKVStep,
     _make_fused_decode_plan,
     _page_views,
@@ -18,7 +19,7 @@ from vllm_ascend.attention.mixed_kv import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv, quantize_dequantize_kv
+from vllm_ascend.ops.triton.mixed_kv_decode import gather_decode_kv, quantize_dequantize_kv
 
 
 @pytest.mark.skipif(
@@ -26,25 +27,29 @@ from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv, 
 )
 @pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("fuse_write", [False, True])
+@pytest.mark.parametrize("wide_int8", [False, True])
 @torch.inference_mode()
-def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write):
+def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, wide_int8):
     # Qwen3.5-4B cache geometry. Exercise a partial tile, a page boundary,
     # non-monotonic page IDs, and different quantization in the same launch.
     block_size = 640
     heads, head_size = 4, 256
-    lengths = [block_size + 2, 16, 33, 1]
-    formats = ("int8", "bf16", "int4", "int4")
+    tile_size = 32 if wide_int8 else READ_TILE
+    lengths = [block_size + 2, tile_size, tile_size * 2 + 1, 1]
+    formats = ("int8",) * len(lengths) if wide_int8 else ("int8", "bf16", "int4", "int4")
     ids = ("eight", "high", "four", "zero")
     choices = dict(zip(ids, ((fmt, False) for fmt in formats), strict=True))
     table = torch.tensor([[4, 1], [3, 0], [2, 0], [5, 0]], dtype=torch.int32)
-    slots = torch.tensor([block_size + 1, 3 * block_size + 15, 2 * block_size + 32, 5 * block_size])
+    slots = torch.tensor(
+        [block_size + 1, 3 * block_size + tile_size - 1, 2 * block_size + tile_size * 2, 5 * block_size]
+    )
     metadata = SimpleNamespace(
         block_tables=table.npu(),
         slot_mapping=slots.npu(),
         actual_seq_lengths_q=list(range(1, len(ids) + 1)),
         seq_lens_list=lengths,
     )
-    plan = _make_fused_decode_plan(MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, READ_TILE)
+    plan = _make_fused_decode_plan(MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, tile_size)
     assert plan is not None
 
     generator = torch.Generator().manual_seed(47)
@@ -55,6 +60,9 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write):
     inputs[:, 0, :, 0] = 127
     inputs[:, 2, :, 0] = 7
     inputs[:, 3].zero_()
+    # Keep scale-1 rows and cover non-exact scales in both K and V. For INT8,
+    # 14.9375 * fp32(1/127) differs by one ULP from 14.9375 / 127.
+    inputs[:, (0, 2), 0, :3] = torch.tensor([14.9375, 7.46875, -7.46875], dtype=torch.bfloat16)
     expected_caches = []
     device_caches = []
     expected_outputs = []
@@ -100,6 +108,7 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write):
         sum(lengths),
         current_kv=device_inputs if fuse_write else None,
         slots=metadata.slot_mapping if fuse_write else None,
+        tile_size=tile_size,
     )
     for actual, expected in zip(actual_outputs, expected_outputs, strict=True):
         assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))
@@ -119,6 +128,7 @@ def test_fused_qdq_keeps_strided_mixed_rows_in_request_order():
     rows[:, 0, :, 0] = 7
     rows[:, 2, :, 0] = 127
     rows[:, 3, :, :] = 0
+    rows[:, (0, 2), 0, :3] = torch.tensor([14.9375, 7.46875, -7.46875], dtype=torch.bfloat16)
     expected = rows.clone()
     expected[:, 0] = _qdq(rows[:, 0], "int4")
     expected[:, 2] = _qdq(rows[:, 2], "int8")

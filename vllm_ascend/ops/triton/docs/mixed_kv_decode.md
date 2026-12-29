@@ -3,7 +3,7 @@
 ## Description
 
 - **Function**. Gather fixed-page K/V directly into contiguous BF16 TND tensors for FIA, optionally writing the current K/V rows in the same launch.
-- **Formula**. For each quantized token and head, use `scale = max(max(abs(x)) / qmax, tiny_fp32)` and `q = clamp(round_even(x / scale), -qmax, qmax)`. The signed limits are 127 for INT8 and 7 for INT4. Restore as `bf16(fp32(q) * scale)`.
+- **Formula**. For each quantized token and head, use `scale = max(max(abs(x)) * fp32(1 / qmax), tiny_fp32)` and `q = clamp(round_even(x / scale), -qmax, qmax)`. The signed limits are 127 for INT8 and 7 for INT4. The reference writer and Triton both multiply by the FP32 reciprocal when computing the scale. Restore as `bf16(fp32(q) * scale)`.
 - **Algorithm**. The gather kernel takes typed BF16, INT8 and FP32 pointers and writes each page-aligned tile directly in FIA's reference batch order. With `fuse_decode_kv_write`, the last tile for each request/head excludes the new row from its history read. The same program quantizes and stores the new row at its assigned slot, then emits its BF16 reconstruction to TND directly. With the option off, the reference PyTorch stores run before the gather.
 - **Target devices**. Ascend A2 and A3. Hardware verification is pending.
 
@@ -28,6 +28,8 @@ Eager single-token decode, full causal attention, fixed pages, head dimension 64
 
 Both modes preserve the existing fixed-page MixKV byte layout. They combine page addressing, payload and scale reads, unpacking and dequantization without concatenating histories. The fused append adds a single writer per current request/head and reuses its quantization result for the attention input. This replaces the per-format write launches for eligible decode batches. Packed pages, prefill and resident conversion use their existing implementations.
 
+`fuse_decode_int8_wide` specializes the gather for batches with at least eight INT8 requests. For page sizes divisible by the chosen tile size, it uses 32 tokens per tile with 256-wide heads and 64 with 64-wide or 128-wide heads. Full history tiles use unmasked INT8 and scale reads. Partial tiles and fused current rows retain per-token bounds. The path uses the same cache bytes and BF16 attention inputs as the 16-token gather.
+
 ## Paged QDQ control
 
 `quantize_dequantize_kv(key, value, row_formats)` takes BF16 current K/V rows and a contiguous int32 precision code per token. It returns contiguous BF16 current K/V with the same symmetric INT8/INT4 quantization applied, leaving BF16 rows unchanged. It handles both prefill and decode rows with head sizes 64, 128 and 256. Native cache writes and attention then use regular BF16 pages. This path measures the cost of repeated KV restoration while keeping the quantized values. Its page footprint is the BF16 footprint.
@@ -38,6 +40,8 @@ Both modes preserve the existing fixed-page MixKV byte layout. They combine page
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mixed_kv_decode.py
 ```
 
-The operator test compares full cache bytes and gathered tensors in both modes against the reference across a 640-token page boundary, nonzero storage offsets, mixed formats, half-way rounding and a zero row in ND and HND layouts. The engine smoke checks both K and V bit for bit before FIA in every layer of the same three-format decode forward. With `--fuse-decode-kv-write`, it also checks the output of the cache write directly against the input values and reference quantizer, and requires that every layer used the fused append.
+The operator test compares full cache bytes and gathered tensors in both modes against the reference across a 640-token page boundary, nonzero storage offsets, mixed formats, half-way rounding and a zero row in ND and HND layouts. It also uses rows with a maximum of `14.9375`, where scale division and FP32 reciprocal multiplication differ. The engine smoke checks both K and V bit for bit before FIA in every layer of the same three-format decode forward. With `--fuse-decode-kv-write`, it also checks the output of the cache write directly against the input values and reference quantizer, and requires that every layer used the fused append.
+
+For the c16 INT8 candidate, the same operator test covers full tiles, partial tiles, and current rows on page boundaries. Run the offline engine smoke with `--mode int8 --optimize-decode --fuse-decode-kv --fuse-decode-kv-write --fuse-decode-int8-wide`. It requires 16 concurrent INT8 decode requests and checks that every attention layer used the wider tile path before accepting the trace.
 
 For the paged QDQ control, run the same file with `-k fused_qdq` to check strided inputs, format ordering, tie rounding and zero handling against the reference. The engine smoke's `--paged-qdq` option checks the fused write preparation and native paging path in the same three-format decode forward.

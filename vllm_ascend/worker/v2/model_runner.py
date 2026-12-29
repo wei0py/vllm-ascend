@@ -936,6 +936,7 @@ class NPUModelRunner(GPUModelRunner):
                                     "fia_calls": step.fia_calls,
                                     "fused_kv_layers": step.fused_kv_layers,
                                     "fused_kv_write_layers": step.fused_kv_write_layers,
+                                    "fused_kv_int8_wide_layers": step.fused_kv_int8_wide_layers,
                                     "verified_fused_kv_layers": step.verified_fused_kv_layers,
                                     "paged_qdq_layers": step.paged_qdq_layers,
                                     "fused_qdq_layers": step.fused_qdq_layers,
@@ -1473,6 +1474,7 @@ class NPUModelRunner(GPUModelRunner):
                 optimize_decode=self.ascend_config.mixed_kv_cache_config.optimize_decode,
                 fuse_decode_kv=self.ascend_config.mixed_kv_cache_config.fuse_decode_kv,
                 fuse_decode_kv_write=self.ascend_config.mixed_kv_cache_config.fuse_decode_kv_write,
+                fuse_decode_int8_wide=self.ascend_config.mixed_kv_cache_config.fuse_decode_int8_wide,
                 verify_fused_decode_kv=self.ascend_config.mixed_kv_cache_config.verify_fused_decode_kv,
                 paged_qdq=self.ascend_config.mixed_kv_cache_config.paged_qdq,
             )

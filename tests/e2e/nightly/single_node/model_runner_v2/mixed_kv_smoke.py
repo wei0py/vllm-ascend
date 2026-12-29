@@ -13,6 +13,7 @@ from uuid import uuid4
 
 TRACE_PREFIX = "mixed_kv_forward "
 CAPACITY_BF16_PAGES = 16
+WIDE_INT8_SMOKE_BATCH = 16
 
 
 def prompt_sizes(mode, packed, check_capacity, block_size):
@@ -41,8 +42,8 @@ def probe(args):
         max_model_len=CAPACITY_BF16_PAGES * args.capacity_block_size if args.check_capacity else 2048,
         block_size=128,
         num_gpu_blocks_override=capacity_units + 1 if args.check_capacity else None,
-        max_num_seqs=4,
-        max_num_batched_tokens=2048 if args.check_capacity else 512,
+        max_num_seqs=WIDE_INT8_SMOKE_BATCH if args.fuse_decode_int8_wide else 4,
+        max_num_batched_tokens=8192 if args.fuse_decode_int8_wide else (2048 if args.check_capacity else 512),
         enable_chunked_prefill=True,
         gpu_memory_utilization=args.memory_utilization,
         additional_config={
@@ -54,6 +55,7 @@ def probe(args):
                 "optimize_decode": args.optimize_decode,
                 "fuse_decode_kv": args.fuse_decode_kv,
                 "fuse_decode_kv_write": args.fuse_decode_kv_write,
+                "fuse_decode_int8_wide": args.fuse_decode_int8_wide,
                 "verify_fused_decode_kv": args.fuse_decode_kv,
                 "paged_qdq": args.paged_qdq,
                 "downshift_watermark": 0.0,
@@ -64,6 +66,8 @@ def probe(args):
     tokenizer = llm.get_tokenizer()
     seed_tokens = tokenizer.encode("Read the records and return the final status. ", add_special_tokens=False)
     requests = prompt_sizes(args.mode, args.packed, args.check_capacity, args.capacity_block_size)
+    if args.fuse_decode_int8_wide:
+        requests = tuple(("int8", 256 + row * 8) for row in range(WIDE_INT8_SMOKE_BATCH))
     prompts = [{"prompt_token_ids": (seed_tokens * count)[:count]} for _, count in requests]
     params = [
         SamplingParams(
@@ -147,6 +151,7 @@ def verify(
     optimize_decode=False,
     fuse_decode_kv=False,
     fuse_decode_kv_write=False,
+    fuse_decode_int8_wide=False,
     paged_qdq=False,
 ):
     """Check observed formats, conversion and bounded storage for each decode step."""
@@ -158,6 +163,8 @@ def verify(
     fused_steps = []
     paged_qdq_steps = []
     required_decode_formats = {"bf16", "int8", "int4"} if mode == "int4" else {"bf16", "int8"}
+    if fuse_decode_int8_wide:
+        required_decode_formats = {"int8"}
     bf16_units = 4 if packed_int4 else 2
     with Path(log_path).open(errors="replace") as stream:
         for line in stream:
@@ -213,6 +220,8 @@ def verify(
             if planned_conversion:
                 conversions.append(forward_id)
             decode_formats = {formats[request_id][0] for request_id in decode_ids}
+            if fuse_decode_int8_wide and len(decode_ids) != WIDE_INT8_SMOKE_BATCH:
+                continue
             if decode_formats == required_decode_formats and (
                 mode != "auto"
                 or any(request_id in previous_bf16 and formats[request_id][0] == "int8" for request_id in decode_ids)
@@ -231,6 +240,8 @@ def verify(
                             raise SystemExit(f"Expected fused KV preparation in every layer of forward {forward_id}")
                         if fuse_decode_kv_write and record.get("fused_kv_write_layers") != expected:
                             raise SystemExit(f"Expected fused cache writes in every layer of forward {forward_id}")
+                        if fuse_decode_int8_wide and record.get("fused_kv_int8_wide_layers") != expected:
+                            raise SystemExit(f"Expected wide INT8 tiles in every layer of forward {forward_id}")
                         if record.get("verified_fused_kv_layers") != expected:
                             raise SystemExit(
                                 f"Missing bitwise K/V validation in forward {forward_id}. "
@@ -254,7 +265,8 @@ def verify(
         raise SystemExit(f"No resident BF16-to-INT8 conversion verified in {log_path}")
     if check_capacity and not capacity_steps:
         raise SystemExit(f"No mixed decode exceeded all-BF16 capacity within the packed budget in {log_path}")
-    print(f"Verified mixed decode forwards: {', '.join(mixed_steps)}")
+    batch = "pure INT8 c16" if fuse_decode_int8_wide else "mixed"
+    print(f"Verified {batch} decode forwards: {', '.join(mixed_steps)}")
     if capacity_steps:
         print(f"Verified decode beyond all-BF16 capacity: {', '.join(capacity_steps)}")
     if conversions:
@@ -283,6 +295,7 @@ def main():
         "--fuse-decode-kv", action="store_true", help="Verify fused KV preparation for fixed-page mixed decode"
     )
     parser.add_argument("--fuse-decode-kv-write", action="store_true", help="Verify fused current KV cache writes")
+    parser.add_argument("--fuse-decode-int8-wide", action="store_true", help="Verify wide tiles with 16 INT8 requests")
     parser.add_argument("--paged-qdq", action="store_true", help="Verify mixed QDQ writes with native BF16 paging")
     parser.add_argument(
         "--check-capacity", action="store_true", help="Require mixed decode beyond a 16-page BF16 budget"
@@ -299,6 +312,8 @@ def main():
         parser.error("--fuse-decode-kv requires --optimize-decode and fixed pages")
     if args.fuse_decode_kv_write and not args.fuse_decode_kv:
         parser.error("--fuse-decode-kv-write requires --fuse-decode-kv")
+    if args.fuse_decode_int8_wide and (not args.fuse_decode_kv or args.base_url or args.mode != "int8"):
+        parser.error("--fuse-decode-int8-wide requires offline --mode int8 and --fuse-decode-kv")
     if args.paged_qdq and (args.packed or args.optimize_decode or args.fuse_decode_kv):
         parser.error("--paged-qdq requires fixed pages and the other decode options off")
     if args.capacity_block_size < 128 or args.capacity_block_size % 128:
@@ -349,6 +364,7 @@ def main():
         optimize_decode=args.optimize_decode,
         fuse_decode_kv=args.fuse_decode_kv,
         fuse_decode_kv_write=args.fuse_decode_kv_write,
+        fuse_decode_int8_wide=args.fuse_decode_int8_wide,
         paged_qdq=args.paged_qdq,
     )
 
