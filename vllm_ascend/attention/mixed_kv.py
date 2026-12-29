@@ -529,9 +529,16 @@ def _verify_fused_write(key, value, caches, plan):
                     scale_page[pages, offsets].view(torch.int32), scales.view(torch.int32)
                 )
             if not matches:
-                raise RuntimeError(
-                    f"Fused MixKV {name} write differs from the reference before FIA ({batch.precision})."
-                )
+                detail = batch.precision
+                if batch.precision != "bf16":
+                    payload, scale_page = _page_views(cache, batch.precision)
+                    codes, scales = _quantize(data, batch.precision)
+                    code_mismatch = int((payload[pages, offsets] != codes).sum().item())
+                    scale_mismatch = int(
+                        (scale_page[pages, offsets].view(torch.int32) != scales.view(torch.int32)).sum().item()
+                    )
+                    detail = f"{batch.precision}, code_mismatch={code_mismatch}, scale_mismatch={scale_mismatch}"
+                raise RuntimeError(f"Fused MixKV {name} write differs from the reference before FIA ({detail}).")
 
 
 def _record_attention(step, precisions, fia_calls, *, converted=False, fused=False):
