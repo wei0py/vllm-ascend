@@ -458,7 +458,7 @@ def allocate_case(args, case, npu):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4])
+    parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4, 16])
     parser.add_argument("--contexts", type=int, nargs="+", default=[129, 641])
     parser.add_argument("--block-sizes", type=int, nargs="+", default=[128, 640])
     parser.add_argument("--heads", type=int, default=16)
