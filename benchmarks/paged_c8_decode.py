@@ -20,11 +20,14 @@ existing gather/QDQ path rather than wiring a 640-page FIA call.
 """
 
 import argparse
+import csv
 import json
 import statistics
+import tempfile
 import time
 from dataclasses import dataclass
 from itertools import accumulate, product
+from pathlib import Path
 
 import torch
 
@@ -140,14 +143,20 @@ def kv_read_bytes(lengths, kv_heads, head_size, element_bytes):
     return sum(lengths) * kv_heads * head_size * 2 * element_bytes
 
 
+HBM_PEAK_GBPS = 800.0
+FLOOR_GBPS = 80.0
+DISCRIMINANT_CASES = ((32, 2048), (8, 4096), (16, 2560))
+
+
 def bandwidth_report(timing, lengths, kv_heads, head_size):
     """Convert attention time into effective GB/s. Floor points are not bandwidth conclusions."""
     bf16_bytes = kv_read_bytes(lengths, kv_heads, head_size, 2)
     int8_bytes = kv_read_bytes(lengths, kv_heads, head_size, 1)
     bf16_gbps = bf16_bytes / (timing["bf16"]["event_us"] * 1e-6) / 1e9
     int8_gbps = int8_bytes / (timing["int8"]["event_us"] * 1e-6) / 1e9
-    # 910B4 HBM is about 800 GB/s. Below 10% of that peak is a launch floor, not a bandwidth result.
-    floor = bf16_gbps < 80
+    # 910B4 HBM is about 800 GB/s. A result above that peak is a timing artifact, not bandwidth.
+    above_peak = bf16_gbps > HBM_PEAK_GBPS or int8_gbps > HBM_PEAK_GBPS
+    floor = bf16_gbps < FLOOR_GBPS or above_peak
     return {
         "path": "direct",
         "bf16_bytes": bf16_bytes,
@@ -155,8 +164,40 @@ def bandwidth_report(timing, lengths, kv_heads, head_size):
         "bf16_gbps": bf16_gbps,
         "int8_gbps": int8_gbps,
         "int8_bandwidth_efficiency": int8_gbps / bf16_gbps,
+        "hbm_peak_gbps": HBM_PEAK_GBPS,
+        "above_peak": above_peak,
         "floor_limited": floor,
         "bandwidth_bound": (not floor) and bf16_gbps >= 400,
+    }
+
+
+def marginal_bandwidth(previous, current):
+    """Adjacent-point bandwidth. A flat time while bytes grow is a launch floor."""
+    bf16_bytes = current["bandwidth"]["bf16_bytes"] - previous["bandwidth"]["bf16_bytes"]
+    int8_bytes = current["bandwidth"]["int8_bytes"] - previous["bandwidth"]["int8_bytes"]
+    bf16_us = current["attention_only"]["bf16"]["event_us"] - previous["attention_only"]["bf16"]["event_us"]
+    int8_us = current["attention_only"]["int8"]["event_us"] - previous["attention_only"]["int8"]["event_us"]
+
+    def gbps(delta_bytes, delta_us):
+        if delta_bytes <= 0 or delta_us <= 0:
+            return None
+        return delta_bytes / (delta_us * 1e-6) / 1e9
+
+    bf16_flat = current["attention_only"]["bf16"]["event_us"] < previous["attention_only"]["bf16"]["event_us"] * 1.1
+    int8_flat = current["attention_only"]["int8"]["event_us"] < previous["attention_only"]["int8"]["event_us"] * 1.1
+    floor = bf16_bytes > 0 and int8_bytes > 0 and bf16_flat and int8_flat
+    bf16_gbps = gbps(bf16_bytes, bf16_us)
+    int8_gbps = gbps(int8_bytes, int8_us)
+    above_peak = any(value is not None and value > HBM_PEAK_GBPS for value in (bf16_gbps, int8_gbps))
+    return {
+        "from_context": previous["context"],
+        "to_context": current["context"],
+        "bf16_bytes": bf16_bytes,
+        "int8_bytes": int8_bytes,
+        "bf16_gbps": bf16_gbps,
+        "int8_gbps": int8_gbps,
+        "above_peak": above_peak,
+        "floor_limited": floor or above_peak,
     }
 
 
@@ -179,22 +220,111 @@ def check_history_sentinel(read_int8, key_pages, value_pages, block_table):
     return {"page": page, "max_abs_delta": delta}
 
 
+def _kernel_field(row, *names):
+    for name in names:
+        if row.get(name):
+            return row[name]
+    return None
+
+
 def profile_fia_kernels(fn):
-    """Best-effort kernel names from one FIA call. Missing profiler support is reported, not fatal."""
+    """Read FIA kernel names from kernel_details.csv. Missing profiler support is reported, not fatal."""
     try:
         import torch_npu
 
-        with torch_npu.profiler.profile() as prof:
+        trace_dir = tempfile.mkdtemp(prefix="fia-profile-")
+        with torch_npu.profiler.profile(
+            activities=[
+                torch_npu.profiler.ProfilerActivity.CPU,
+                torch_npu.profiler.ProfilerActivity.NPU,
+            ],
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(trace_dir),
+        ):
             fn()
             torch.npu.synchronize()
-        names = []
-        for event in prof.events():
-            name = getattr(event, "name", None) or getattr(event, "key", None)
-            if name and ("Attention" in name or "FIA" in name or "FusedInfer" in name):
-                names.append(str(name))
-        return {"kernels": sorted(set(names)), "tiling_key": None}
+        details = sorted(Path(trace_dir).rglob("kernel_details.csv"))
+        if not details:
+            return {"kernels": [], "tiling_key": None, "profiler_error": "kernel_details.csv missing"}
+        rows = []
+        with details[0].open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                name = _kernel_field(row, "Name", "Op Name", "Kernel Name", "name") or ""
+                if any(token in name for token in ("Attention", "FIA", "FusedInfer")):
+                    rows.append(
+                        {
+                            "name": name,
+                            "duration_us": _kernel_field(row, "Duration(us)", "Task Duration(us)", "duration_us"),
+                            "aicore_time_us": _kernel_field(row, "aicore_time(us)", "Aicore Time(us)"),
+                            "aiv_time_us": _kernel_field(row, "aiv_time(us)", "Aiv Time(us)"),
+                        }
+                    )
+        return {
+            "kernels": sorted({row["name"] for row in rows}),
+            "kernel_rows": rows[:32],
+            "tiling_key": None,
+        }
     except Exception as error:
         return {"kernels": [], "tiling_key": None, "profiler_error": str(error)}
+
+
+def measure_repeated_fia(fn, *, warmup, iterations, rounds):
+    """Time one FIA call against two back-to-back calls on the same pages."""
+
+    def pair():
+        fn()
+        fn()
+
+    single = []
+    paired = []
+    for _ in range(warmup):
+        fn()
+    torch.npu.synchronize()
+    for _ in range(rounds):
+        for bucket, call, count in ((single, fn, 1), (paired, pair, 2)):
+            start = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            start.record()
+            for _ in range(iterations):
+                call()
+            end.record()
+            end.synchronize()
+            bucket.append(start.elapsed_time(end) * 1000 / iterations)
+    single_us = statistics.median(single)
+    pair_us = statistics.median(paired)
+    return {
+        "single_event_us": single_us,
+        "pair_event_us": pair_us,
+        "extra_launch_us": pair_us - single_us,
+    }
+
+
+def measure_lse_merge(batch, heads, head_size, device, *, warmup, iterations, rounds):
+    """Time npu_attention_update on two decode outputs. A missing op is reported, not fatal."""
+    try:
+        import torch_npu
+
+        output = torch.zeros((batch, heads, head_size), device=device, dtype=torch.bfloat16)
+        lse = torch.zeros((batch, heads, 1), device=device, dtype=torch.float32)
+
+        def merge():
+            torch_npu.npu_attention_update((lse, lse), (output, output), 0)
+
+        samples = []
+        for _ in range(warmup):
+            merge()
+        torch.npu.synchronize()
+        for _ in range(rounds):
+            start = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            start.record()
+            for _ in range(iterations):
+                merge()
+            end.record()
+            end.synchronize()
+            samples.append(start.elapsed_time(end) * 1000 / iterations)
+        return {"event_us": statistics.median(samples)}
+    except Exception as error:
+        return {"event_us": None, "merge_error": str(error)}
 
 
 def allocate_case(args, lengths, npu):
@@ -464,10 +594,20 @@ def parse_args():
         help="Sweep c16 contexts 1024..4096 on the direct ND path to locate the bandwidth cliff.",
     )
     parser.add_argument("--profile-fia", action="store_true", help="Record FIA kernel names for each timed case.")
+    parser.add_argument(
+        "--discriminant",
+        action="store_true",
+        help="Run c32/2048, c8/4096 and c16/2560 to see whether the INT8 cliff follows context or total bytes.",
+    )
     args = parser.parse_args()
+    if args.cliff_scan and args.discriminant:
+        parser.error("Use either --cliff-scan or --discriminant.")
     if args.cliff_scan:
         args.batch_sizes = [16]
         args.contexts = [1024, 1536, 2048, 2560, 3072, 4096]
+        args.read_only = True
+        args.int8_kv_layout = "ND"
+    if args.discriminant:
         args.read_only = True
         args.int8_kv_layout = "ND"
     dims = [*args.batch_sizes, *args.contexts, args.block_size, args.heads, args.kv_heads, args.head_size]
@@ -494,7 +634,9 @@ def main():
         import torch_npu
 
         torch.npu.set_device(args.device)
-    for batch, context in product(args.batch_sizes, args.contexts):
+    pairs = list(DISCRIMINANT_CASES) if args.discriminant else list(product(args.batch_sizes, args.contexts))
+    timed_cases = []
+    for batch, context in pairs:
         lengths = [max(1, context - (i % 4) * 32) for i in range(batch)]
         case = {
             "batch_size": batch,
@@ -538,13 +680,34 @@ def main():
                         case["bandwidth_bnsd"]["path"] = "workspace_bnsd"
                     if args.profile_fia:
                         case["fia_profile"] = profile_fia_kernels(ri)
+                    if args.discriminant and batch == 16 and context == 2560:
+                        case["repeated_fia"] = measure_repeated_fia(ri, **options)
+                        case["lse_merge"] = measure_lse_merge(
+                            batch, args.heads, args.head_size, torch.device("npu", args.device), **options
+                        )
                     if args.int8_kv_layout == "ND" and quant_write is not None:
                         case["quant_write"] = measure_pair(write_bf16_current, quant_write, **options)
                     if wi is not None:
                         case["decode_step"] = measure_pair(wb, wi, **options)
             except (RuntimeError, AssertionError) as error:
                 raise RuntimeError(f"Native C8 probe failed for {case}") from error
+        if args.cliff_scan and "attention_only" in case:
+            timed_cases.append(case)
+            if len(timed_cases) > 1:
+                case["marginal_bandwidth"] = marginal_bandwidth(timed_cases[-2], timed_cases[-1])
         print(json.dumps(case), flush=True)
+    if args.cliff_scan and len(timed_cases) > 1:
+        print(
+            json.dumps(
+                {
+                    "cliff_scan_marginal": [
+                        marginal_bandwidth(previous, current)
+                        for previous, current in zip(timed_cases, timed_cases[1:], strict=True)
+                    ]
+                }
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

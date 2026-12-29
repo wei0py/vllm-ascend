@@ -435,3 +435,42 @@ def test_map_640_dry_run_does_not_claim_fia_accepted_physical_pages(monkeypatch,
     assert case["fia_block_size"] == 128
     assert case["fia_accepts_640_physical_pages"] is False
     assert case["kernel_block_table"] == [[0, 1, 2, 3]]
+
+
+def test_bandwidth_above_peak_is_floor_limited():
+    probe = _load_probe()
+    timing = {
+        "bf16": {"event_us": 1.0},
+        "int8": {"event_us": 1.0},
+    }
+    report = probe["bandwidth_report"](timing, [1536] * 16, 4, 256)
+    assert report["above_peak"] is True
+    assert report["floor_limited"] is True
+
+
+def test_marginal_bandwidth_marks_flat_time_as_floor():
+    probe = _load_probe()
+
+    def case(context, event_us):
+        lengths = [context] * 16
+        timing = {"bf16": {"event_us": event_us}, "int8": {"event_us": event_us}}
+        return {
+            "context": context,
+            "attention_only": timing,
+            "bandwidth": probe["bandwidth_report"](timing, lengths, 4, 256),
+        }
+
+    flat = probe["marginal_bandwidth"](case(1024, 110.0), case(1536, 112.0))
+    assert flat["floor_limited"] is True
+    grown = probe["marginal_bandwidth"](case(2560, 200.0), case(3072, 280.0))
+    assert grown["floor_limited"] is False
+    assert grown["int8_gbps"] is not None
+
+
+def test_discriminant_dry_run_prints_the_three_threshold_cases(monkeypatch, capsys):
+    probe = _load_probe()
+    monkeypatch.setattr(sys, "argv", [PROBE_PATH, "--dry-run", "--discriminant"])
+    probe["main"]()
+    cases = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+    assert [(case["batch_size"], case["context"]) for case in cases] == [(32, 2048), (8, 4096), (16, 2560)]
+    assert all(case["read_only"] and case["int8_kv_layout"] == "ND" for case in cases)
