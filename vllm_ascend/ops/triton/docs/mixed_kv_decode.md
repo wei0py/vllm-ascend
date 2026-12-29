@@ -3,7 +3,7 @@
 ## Description
 
 - **Function**. Gather fixed-page K/V directly into contiguous BF16 TND tensors for FIA, optionally writing the current K/V rows in the same launch. A write-only launch can quantize and scatter the current rows without reading history.
-- **Formula**. For each quantized token and head, use `scale = max(max(abs(x)) / qmax, tiny_fp32)` and `q = clamp(round_even(x / scale), -qmax, qmax)`. The signed limits are 127 for INT8 and 7 for INT4. Restore as `bf16(fp32(q) * scale)`.
+- **Formula**. For each quantized token and head, use `scale = max(max(abs(x)) / qmax, tiny_fp32)` and `q = clamp(round_even(x / scale), -qmax, qmax)`. The fused store uses the same division as the PyTorch reference, so the stored scale and codes stay bit-identical. The signed limits are 127 for INT8 and 7 for INT4. Restore as `bf16(fp32(q) * scale)`.
 - **Algorithm**. The gather kernel takes typed BF16, INT8 and FP32 pointers and writes each page-aligned tile directly in FIA's reference batch order. With `fuse_decode_kv_write`, the last tile for each request/head excludes the new row from its history read. The same program quantizes and stores the new row at its assigned slot, then emits its BF16 reconstruction to TND directly. With the option off, the reference PyTorch stores run before the gather.
 - **Target devices**. Ascend A2 and A3. Hardware verification is pending.
 

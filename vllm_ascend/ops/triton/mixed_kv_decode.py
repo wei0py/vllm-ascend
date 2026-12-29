@@ -13,8 +13,10 @@ READ_TILE = 16
 def _quantize_row(values, precision):
     limit = tl.where(precision == 1, 127.0, 7.0)
     data = values.to(tl.float32)
-    scale = tl.maximum(tl.div_rn(tl.max(tl.abs(data), 0), limit), 1.1754943508222875e-38)
-    quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(data, scale))
+    # Match the PyTorch reference store: scale = amax / qmax, then round-to-even.
+    # tl.div_rn can differ from that reference by 1 ULP and flip a quantized code.
+    scale = tl.maximum(tl.max(tl.abs(data), 0) / limit, 1.1754943508222875e-38)
+    quantized = tl.extra.cann.libdevice.nearbyint(data / scale)
     return tl.minimum(tl.maximum(quantized, -limit), limit), scale
 
 

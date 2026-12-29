@@ -280,7 +280,8 @@ def allocate_case(args, case, npu):
     device = torch.device("npu", args.device)
     lengths = case["lengths"]
     formats = tuple(case["formats"])
-    layout = build_page_layout(lengths, args.block_size)
+    block_size = case["block_size"]
+    layout = build_page_layout(lengths, block_size)
     generator = torch.Generator().manual_seed(args.seed)
     history = torch.randn(
         2, len(lengths), max(lengths), args.kv_heads, args.head_size, generator=generator, dtype=torch.bfloat16
@@ -291,17 +292,17 @@ def allocate_case(args, case, npu):
         current[:, -1].zero_()
     query = torch.randn(len(lengths), args.heads, args.head_size, generator=generator, dtype=torch.bfloat16).npu()
     caches = allocate_caches(
-        layout.num_pages, args.block_size, args.kv_heads, args.head_size, case["layout"] == "hnd", device
+        layout.num_pages, block_size, args.kv_heads, args.head_size, case["layout"] == "hnd", device
     )
-    write_history(caches, history, layout, lengths, formats, args.block_size)
+    write_history(caches, history, layout, lengths, formats, block_size)
     history_snapshot = clone_caches(caches)
     ids = tuple(f"r{i}" for i in range(len(lengths)))
-    metadata, plan = make_plan(ids, formats, lengths, layout.table, layout.slots, args.block_size, device)
+    metadata, plan = make_plan(ids, formats, lengths, layout.table, layout.slots, block_size, device)
     key, value = current[0].npu(), current[1].npu()
     views = tuple(_page_views(cache, "int8") for cache in caches)
     codes = format_codes(formats, device)
-    pages = (layout.slots // args.block_size).to(device)
-    offsets = (layout.slots % args.block_size).to(device)
+    pages = (layout.slots // block_size).to(device)
+    offsets = (layout.slots % block_size).to(device)
     scale = args.head_size**-0.5
     reordered_query = query if plan.reordered_rows is None else query.index_select(0, plan.reordered_rows)
 
@@ -353,10 +354,10 @@ def allocate_case(args, case, npu):
                 raise RuntimeError("Standalone write reconstruction differs from the reference quantizer.")
     unused = caches[0].new_full((), -9)
     for row, length in enumerate(lengths):
-        if length % args.block_size == 0:
+        if length % block_size == 0:
             continue
-        next_offset = length % args.block_size
-        page = int(layout.table[row, length // args.block_size])
+        next_offset = length % block_size
+        page = int(layout.table[row, length // block_size])
         if not torch.equal(caches[0][page, next_offset], unused.expand_as(caches[0][page, next_offset])):
             raise RuntimeError("Current-token append wrote past the assigned MixKV slot.")
 
@@ -385,7 +386,7 @@ def allocate_case(args, case, npu):
         raise RuntimeError("Write-off and write-on history reads diverged.")
 
     def host_schedule():
-        make_plan(ids, formats, lengths, layout.table, layout.slots, args.block_size, device)
+        make_plan(ids, formats, lengths, layout.table, layout.slots, block_size, device)
 
     def scale_compute():
         quantize_grouped(key, value, formats)
