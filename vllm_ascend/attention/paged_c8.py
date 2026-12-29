@@ -150,3 +150,65 @@ def decode_paged_c8(
         sparse_mode=0,
     )
     return output.squeeze(2)
+
+
+def paged_attention_kwargs(
+    query,
+    key_pages,
+    value_pages,
+    block_table,
+    seq_lens,
+    *,
+    num_heads,
+    num_kv_heads,
+    block_size,
+    softmax_scale,
+    key_scale=None,
+    value_scale=None,
+):
+    """Build one paged FIA call. INT8 pages pass the static antiquant scales."""
+    kwargs = {
+        "query": query if query.ndim == 4 else query.unsqueeze(2),
+        "key": key_pages,
+        "value": value_pages,
+        "block_table": block_table,
+        "actual_seq_lengths_kv": seq_lens,
+        "num_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "input_layout": "BNSD",
+        "scale": softmax_scale,
+        "block_size": block_size,
+        "sparse_mode": 0,
+    }
+    if key_scale is not None:
+        kwargs.update(
+            key_antiquant_scale=key_scale,
+            value_antiquant_scale=value_scale,
+            antiquant_mode=0,
+            key_antiquant_mode=0,
+            value_antiquant_mode=0,
+            inner_precise=1,
+        )
+    return kwargs
+
+
+def prepare_paged_fia_runner(npu, kwargs, output_like):
+    """Reuse one FIA workspace when the runtime exposes the max-workspace API."""
+    get_workspace = getattr(npu, "_npu_fused_infer_attention_score_get_max_workspace", None)
+    out_api = getattr(npu.npu_fused_infer_attention_score, "out", None)
+    if get_workspace is None or out_api is None:
+        def run():
+            output, _ = npu.npu_fused_infer_attention_score(**kwargs)
+            return output.squeeze(2)
+
+        return run, None
+    workspace = get_workspace(**kwargs)
+    output = output_like.new_empty((*output_like.shape[:-1], 1, output_like.shape[-1]))
+    softmax_lse = output_like.new_empty(1)
+
+    def run():
+        out_api(workspace=workspace, out=[output, softmax_lse], **kwargs)
+        return output.squeeze(2)
+
+    workspace_bytes = int(workspace.nbytes) if hasattr(workspace, "nbytes") else None
+    return run, workspace_bytes

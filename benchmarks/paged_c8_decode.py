@@ -35,6 +35,8 @@ from vllm_ascend.attention.paged_c8 import (
     expand_logical_block_table,
     kernel_pages_per_logical_block,
     map_logical_positions_to_kernel_slots,
+    paged_attention_kwargs,
+    prepare_paged_fia_runner,
     quantize_c8_rows,
     write_c8_nd_pages,
     write_c8_pages,
@@ -134,6 +136,28 @@ def measure_pair(bf16, int8, *, warmup, iterations, rounds):
     return result
 
 
+def kv_read_bytes(lengths, kv_heads, head_size, element_bytes):
+    return sum(lengths) * kv_heads * head_size * 2 * element_bytes
+
+
+def bandwidth_report(timing, lengths, kv_heads, head_size):
+    """Convert attention time into effective GB/s. Floor points are not bandwidth conclusions."""
+    bf16_bytes = kv_read_bytes(lengths, kv_heads, head_size, 2)
+    int8_bytes = kv_read_bytes(lengths, kv_heads, head_size, 1)
+    bf16_gbps = bf16_bytes / (timing["bf16"]["event_us"] * 1e-6) / 1e9
+    int8_gbps = int8_bytes / (timing["int8"]["event_us"] * 1e-6) / 1e9
+    floor = timing["bf16"]["event_us"] < 150
+    return {
+        "bf16_bytes": bf16_bytes,
+        "int8_bytes": int8_bytes,
+        "bf16_gbps": bf16_gbps,
+        "int8_gbps": int8_gbps,
+        "int8_bandwidth_efficiency": int8_gbps / bf16_gbps,
+        "floor_limited": floor,
+        "bandwidth_bound": (not floor) and bf16_gbps >= 400,
+    }
+
+
 def allocate_case(args, lengths, npu):
     """Prepare the chosen page layout and validate FIA against same-value controls."""
     # ND pages stay host-prefilled for attention-only A/B. Decode-step writes the
@@ -213,6 +237,22 @@ def allocate_case(args, lengths, npu):
         )
         return output.reshape_as(query)
 
+    def read_bf16_bnsd():
+        output, _ = npu.npu_fused_infer_attention_score(
+            query=query_bnsd,
+            key=bf16_views[0],
+            value=bf16_views[1],
+            block_table=block_table,
+            input_layout="BNSD",
+            block_size=args.block_size,
+            actual_seq_lengths_kv=lengths,
+            num_key_value_heads=args.kv_heads,
+            num_heads=args.heads,
+            scale=score_scale,
+            sparse_mode=0,
+        )
+        return output.reshape_as(query)
+
     def read_int8():
         return decode_paged_c8(
             query_bnsd,
@@ -226,6 +266,38 @@ def allocate_case(args, lengths, npu):
             block_size=args.block_size,
             softmax_scale=score_scale,
         )
+
+    read_bf16_bnsd_timed, bf16_workspace = prepare_paged_fia_runner(
+        npu,
+        paged_attention_kwargs(
+            query_bnsd,
+            bf16_views[0],
+            bf16_views[1],
+            block_table,
+            lengths,
+            num_heads=args.heads,
+            num_kv_heads=args.kv_heads,
+            block_size=args.block_size,
+            softmax_scale=score_scale,
+        ),
+        query,
+    )
+    read_int8_timed, int8_workspace = prepare_paged_fia_runner(
+        npu,
+        paged_attention_kwargs(
+            query_bnsd,
+            *c8_pages,
+            block_table,
+            lengths,
+            num_heads=args.heads,
+            num_kv_heads=args.kv_heads,
+            block_size=args.block_size,
+            softmax_scale=score_scale,
+            key_scale=k_ascend_scale,
+            value_scale=v_ascend_scale,
+        ),
+        query,
+    )
 
     def step_bf16():
         write_bf16(k_current, v_current, current_slots)
@@ -261,6 +333,8 @@ def allocate_case(args, lengths, npu):
     v_restored = (v_codes.float() * v_scale.float()).bfloat16()
     write_bf16(k_restored, v_restored, slot_indices)
     control = read_bf16().cpu()
+    if use_nd:
+        torch.testing.assert_close(read_bf16_bnsd().cpu().float(), control.float(), rtol=0.04, atol=0.02)
     difference = native.float() - control.float()
     torch.testing.assert_close(native.float(), control.float(), rtol=0.04, atol=0.02)
     max_relative_l2 = (
@@ -291,7 +365,20 @@ def allocate_case(args, lengths, npu):
     }
     decode_step = None if use_nd and read_only else step_int8
     write_step = None if use_nd and read_only else quant_write_int8
-    return read_bf16, read_int8, step_bf16, decode_step, accuracy, memory, write_bf16_current, write_step
+    timed_reads = (read_bf16_bnsd_timed, read_int8_timed) if use_nd else (read_bf16, read_int8)
+    workspaces = {"bf16_bnsd": bf16_workspace, "int8_nd": int8_workspace}
+    return (
+        read_bf16,
+        read_int8,
+        step_bf16,
+        decode_step,
+        accuracy,
+        memory,
+        write_bf16_current,
+        write_step,
+        timed_reads,
+        workspaces,
+    )
 
 
 def parse_args():
@@ -376,12 +463,22 @@ def main():
             case["fia_accepts_640_physical_pages"] = False
         if not args.dry_run:
             try:
-                rb, ri, wb, wi, case["accuracy"], case["memory"], write_bf16_current, quant_write = allocate_case(
-                    args, lengths, torch_npu
+                rb, ri, wb, wi, case["accuracy"], case["memory"], write_bf16_current, quant_write, timed, workspaces = (
+                    allocate_case(args, lengths, torch_npu)
                 )
+                case["fia_workspace_bytes"] = workspaces
                 if not args.check_only:
                     options = dict(warmup=args.warmup, iterations=args.iterations, rounds=args.rounds)
                     case["attention_only"] = measure_pair(rb, ri, **options)
+                    if args.int8_kv_layout == "ND":
+                        case["attention_only_bnsd"] = measure_pair(timed[0], timed[1], **options)
+                        case["bandwidth"] = bandwidth_report(
+                            case["attention_only_bnsd"], lengths, args.kv_heads, args.head_size
+                        )
+                    else:
+                        case["bandwidth"] = bandwidth_report(
+                            case["attention_only"], lengths, args.kv_heads, args.head_size
+                        )
                     if args.int8_kv_layout == "ND" and quant_write is not None:
                         case["quant_write"] = measure_pair(write_bf16_current, quant_write, **options)
                     if wi is not None:

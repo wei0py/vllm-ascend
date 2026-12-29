@@ -95,7 +95,8 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
                 nz[page, offset] = data.reshape(-1, args.kv_heads, args.head_size // 32, 32)
 
     def attention(query, key, value, **kwargs):
-        int8 = kwargs["input_layout"] == "BNSD"
+        int8 = key.dtype == torch.int8
+        bnsd = kwargs["input_layout"] == "BNSD"
         observed.append("int8" if int8 else "bf16")
         if int8:
             assert query.shape == (len(lengths), args.heads, 1, args.head_size)
@@ -110,9 +111,13 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
                 value = value.permute(0, 3, 1, 2, 4)
             query = query.squeeze(2)
         else:
-            assert query.shape == query_shape
             assert key.dtype == value.dtype == torch.bfloat16
-            assert kwargs["actual_seq_lengths"] == list(range(1, len(lengths) + 1))
+            if bnsd:
+                assert query.shape == (len(lengths), args.heads, 1, args.head_size)
+                query = query.squeeze(2)
+            else:
+                assert query.shape == query_shape
+                assert kwargs["actual_seq_lengths"] == list(range(1, len(lengths) + 1))
         key, value = key.reshape(page_shape), value.reshape(page_shape)
         assert kwargs["num_heads"] == args.heads
         assert kwargs["num_key_value_heads"] == args.kv_heads
@@ -131,7 +136,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
         result = torch.stack(output)
         if int8 and corrupt:
             result.zero_()
-        return (result.unsqueeze(2) if int8 else result), None
+        return (result.unsqueeze(2) if bnsd else result), None
 
     npu = SimpleNamespace(npu_scatter_pa_kv_cache=scatter, npu_fused_infer_attention_score=attention)
     _install_cpu_npu(monkeypatch, npu)
@@ -145,7 +150,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
             with pytest.raises(RuntimeError, match="Native C8 probe failed") as error:
                 probe["main"]()
             assert isinstance(error.value.__cause__, AssertionError)
-            assert observed == ["int8", "bf16"]
+            assert observed == ["int8", "bf16", "bf16"]
             return
         probe["main"]()
         case = json.loads(capsys.readouterr().out)
@@ -154,7 +159,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
         assert case["accuracy"]["worst_request_relative_l2_vs_bf16_with_same_quantized_values"] == 0
         assert case["memory"]["bf16_page_bytes"] == 2 * case["memory"]["int8_page_bytes"]
         assert "attention_only" not in case and "decode_step" not in case
-        assert observed == ["int8", "bf16", "bf16"]
+        assert observed == ["int8", "bf16", "bf16", "bf16"]
         return
 
     if corrupt:
@@ -164,7 +169,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
         return
     read_bf16, read_int8, step_bf16, step_int8, accuracy, memory, *_ = probe["allocate_case"](args, lengths, npu)
 
-    assert observed == ["int8", "bf16", "bf16"]
+    assert observed == (["int8", "bf16", "bf16", "bf16"] if use_nd else ["int8", "bf16", "bf16"])
     assert accuracy["max_abs_vs_bf16_with_same_quantized_values"] == 0
     assert memory["bf16_page_bytes"] == 2 * memory["int8_page_bytes"]
     assert memory["int8_read_scale_bytes"] == 512
@@ -197,23 +202,26 @@ def test_nd_probe_times_attention_and_device_write_without_check_only(monkeypatc
         value_cache[page, offset] = value
 
     def attention(query, key, value, **kwargs):
-        int8 = kwargs["input_layout"] == "BNSD"
+        int8 = key.dtype == torch.int8
+        bnsd = kwargs["input_layout"] == "BNSD"
         if int8:
             key = (key.reshape(page_shape).float() * kwargs["key_antiquant_scale"].reshape(1, 4, 256)).bfloat16()
             value = (value.reshape(page_shape).float() * kwargs["value_antiquant_scale"].reshape(1, 4, 256)).bfloat16()
             query = query.squeeze(2)
         else:
             key, value = key.reshape(page_shape), value.reshape(page_shape)
+            if bnsd:
+                query = query.squeeze(2)
         output = []
         for i, slots in enumerate(layout.slots.split(lengths)):
             page, offset = slots // args.block_size, slots % args.block_size
             output.append(probe["dense_reference"](query[i], key[page, offset], value[page, offset]).bfloat16())
         result = torch.stack(output)
-        return (result.unsqueeze(2) if int8 else result), None
+        return (result.unsqueeze(2) if bnsd else result), None
 
     npu = SimpleNamespace(npu_scatter_pa_kv_cache=scatter, npu_fused_infer_attention_score=attention)
     _install_cpu_npu(monkeypatch, npu, timed=True)
-    read_bf16, read_int8, step_bf16, step_int8, accuracy, _, write_bf16, quant_write = probe["allocate_case"](
+    read_bf16, read_int8, step_bf16, step_int8, accuracy, _, write_bf16, quant_write, *_ = probe["allocate_case"](
         args, lengths, npu
     )
     assert step_int8 is not None and quant_write is not None
@@ -272,7 +280,9 @@ def test_nd_probe_times_attention_and_device_write_without_check_only(monkeypatc
     probe["main"]()
     case = json.loads(capsys.readouterr().out)
     assert case["check_only"] is False
-    assert "attention_only" in case and "quant_write" in case and "decode_step" in case
+    assert "attention_only" in case and "attention_only_bnsd" in case
+    assert "quant_write" in case and "decode_step" in case
+    assert case["bandwidth"]["bf16_bytes"] == 2 * case["bandwidth"]["int8_bytes"]
 
 
 def test_nd_read_only_skips_decode_step(monkeypatch, capsys):
@@ -299,23 +309,27 @@ def test_nd_read_only_skips_decode_step(monkeypatch, capsys):
         value_cache[page, offset] = value
 
     def attention(query, key, value, **kwargs):
-        int8 = kwargs["input_layout"] == "BNSD"
+        int8 = key.dtype == torch.int8
+        bnsd = kwargs["input_layout"] == "BNSD"
         if int8:
             key = (key.reshape(page_shape).float() * kwargs["key_antiquant_scale"].reshape(1, 4, 256)).bfloat16()
             value = (value.reshape(page_shape).float() * kwargs["value_antiquant_scale"].reshape(1, 4, 256)).bfloat16()
             query = query.squeeze(2)
         else:
             key, value = key.reshape(page_shape), value.reshape(page_shape)
+            if bnsd:
+                query = query.squeeze(2)
         output = []
         for i, slots in enumerate(layout.slots.split(lengths)):
             page, offset = slots // args.block_size, slots % args.block_size
             output.append(probe["dense_reference"](query[i], key[page, offset], value[page, offset]).bfloat16())
         result = torch.stack(output)
-        return (result.unsqueeze(2) if int8 else result), None
+        return (result.unsqueeze(2) if bnsd else result), None
 
     npu = SimpleNamespace(npu_scatter_pa_kv_cache=scatter, npu_fused_infer_attention_score=attention)
     _install_cpu_npu(monkeypatch, npu, timed=True)
-    *_, step_int8, _, _, _, quant_write = probe["allocate_case"](args, lengths, npu)
+    allocated = probe["allocate_case"](args, lengths, npu)
+    step_int8, quant_write = allocated[3], allocated[7]
     assert step_int8 is None and quant_write is None
 
     monkeypatch.setattr(
