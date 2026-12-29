@@ -13,6 +13,7 @@ from __future__ import annotations
 import torch
 
 INT4_QMAX = 7
+INT4_GROUP = 32
 READ_TILE = 16
 SUPPORTED_HEAD_SIZES = (64, 128, 256)
 _FP32_TINY = 1.1754943508222875e-38
@@ -69,6 +70,22 @@ def quantize_int4_rows(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = (values.abs().amax(dim=-1, keepdim=True) / INT4_QMAX).clamp_min(_FP32_TINY)
     quantized = (values / scale).round().clamp(-INT4_QMAX, INT4_QMAX)
     return pack_int4_codes(quantized), scale
+
+
+def quantize_int4_group_rows(data: torch.Tensor, group_size: int = INT4_GROUP) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric INT4 with one scale per group along the head dimension."""
+    if data.shape[-1] % group_size:
+        raise ValueError("INT4 group quantization needs a head size divisible by the group size.")
+    grouped = data.float().reshape(*data.shape[:-1], -1, group_size)
+    scale = (grouped.abs().amax(dim=-1, keepdim=True) / INT4_QMAX).clamp_min(_FP32_TINY)
+    quantized = (grouped / scale).round().clamp(-INT4_QMAX, INT4_QMAX)
+    return pack_int4_codes(quantized.flatten(-2)), scale.squeeze(-1)
+
+
+def dequantize_int4_group_rows(packed: torch.Tensor, scales: torch.Tensor, group_size: int = INT4_GROUP) -> torch.Tensor:
+    """Restore BF16 rows from group-scaled INT4 codes."""
+    codes = unpack_int4_codes(packed).to(torch.float32).reshape(*packed.shape[:-1], -1, group_size)
+    return (codes * scales.to(torch.float32).unsqueeze(-1)).flatten(-2).to(torch.bfloat16)
 
 
 def write_int4_pages(

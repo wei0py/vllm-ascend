@@ -23,6 +23,8 @@ fused_int4_paged_decode = _MODULE.fused_int4_paged_decode
 int4_paged_decode_attention = _MODULE.int4_paged_decode_attention
 read_int4_pages = _MODULE.read_int4_pages
 write_int4_pages = _MODULE.write_int4_pages
+dequantize_int4_group_rows = _MODULE.dequantize_int4_group_rows
+quantize_int4_group_rows = _MODULE.quantize_int4_group_rows
 
 
 @dataclass
@@ -204,12 +206,27 @@ def allocate_case(args, lengths, npu):
     torch.testing.assert_close(cpu_ref.float(), dense_out.float(), rtol=0.02, atol=0.02)
     torch.testing.assert_close(gather_out.float(), dense_out.float(), rtol=0.04, atol=0.02)
     torch.testing.assert_close(fused_out.float(), cpu_ref.float(), rtol=0.04, atol=0.02)
+    group_k, group_k_scale = quantize_int4_group_rows(key)
+    group_v, group_v_scale = quantize_int4_group_rows(value)
+    restored_group_k = dequantize_int4_group_rows(group_k, group_k_scale)
+    restored_group_v = dequantize_int4_group_rows(group_v, group_v_scale)
+    group_dense = []
+    bf16_dense = []
+    for row in range(len(lengths)):
+        start, end = offsets[row : row + 2]
+        group_dense.append(dense_reference(query[row], restored_group_k[start:end], restored_group_v[start:end]))
+        bf16_dense.append(dense_reference(query[row], key[start:end], value[start:end]))
+    group_out = torch.stack(group_dense)
+    bf16_ref = torch.stack(bf16_dense)
     accuracy = {
         "max_abs_cpu_ref_vs_dense_int4": (cpu_ref.float() - dense_out.float()).abs().max().item(),
         "max_abs_gather_vs_dense_int4": (gather_out.float() - dense_out.float()).abs().max().item(),
         "max_abs_fused_vs_cpu_ref": (fused_out.float() - cpu_ref.float()).abs().max().item(),
         "relative_l2_fused_vs_bf16": (fused_out.float() - bf16_out.float()).norm().item()
         / max(bf16_out.float().norm().item(), 1e-8),
+        "relative_l2_group32_vs_bf16": (group_out.float() - bf16_ref.float()).norm().item()
+        / max(bf16_ref.float().norm().item(), 1e-8),
+        "speed_path_frozen": True,
     }
     memory = page_memory(layout.num_pages, args.block_size, args.kv_heads, args.head_size)
     paths = {"bf16": read_bf16, "int4_gather": read_int4_gather, "int4_fused": read_int4_fused}

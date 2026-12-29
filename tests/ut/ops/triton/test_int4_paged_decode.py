@@ -8,11 +8,13 @@ import torch
 
 from vllm_ascend.ops.triton import int4_paged_decode as int4_decode
 from vllm_ascend.ops.triton.int4_paged_decode import (
+    dequantize_int4_group_rows,
     dequantize_int4_rows,
     fused_int4_paged_decode,
     int4_page_views,
     int4_paged_decode_attention,
     pack_int4_codes,
+    quantize_int4_group_rows,
     quantize_int4_rows,
     read_int4_pages,
     unpack_int4_codes,
@@ -63,6 +65,20 @@ def test_pack_unpack_roundtrip_covers_signed_nibbles_and_zeros(codes, scale):
     values = dequantize_int4_rows(packed, torch.tensor([[scale]]))
     expected = (codes.float() * scale).to(torch.bfloat16)
     assert torch.equal(values.view(torch.int16), expected.view(torch.int16))
+
+
+def test_group32_scales_restore_closer_than_one_scale_per_head():
+    generator = torch.Generator().manual_seed(3)
+    data = torch.randn((4, 2, 256), generator=generator, dtype=torch.bfloat16)
+    data[..., :32] *= 8
+    row_packed, row_scale = quantize_int4_rows(data)
+    group_packed, group_scale = quantize_int4_group_rows(data)
+    row_restored = dequantize_int4_rows(row_packed, row_scale)
+    group_restored = dequantize_int4_group_rows(group_packed, group_scale)
+    row_error = (row_restored.float() - data.float()).norm()
+    group_error = (group_restored.float() - data.float()).norm()
+    assert group_scale.shape == (4, 2, 8)
+    assert group_error < row_error
 
 
 def test_zero_row_uses_tiny_scale_and_restores_zeros():

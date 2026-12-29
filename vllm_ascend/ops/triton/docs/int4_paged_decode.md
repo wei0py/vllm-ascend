@@ -13,7 +13,7 @@
   3. Walk the KV history in 16-token tiles. For each tile, resolve pages through the block table and unpack INT4 K once.
   4. Score the GQA group against that K tile with `tl.dot`, padding the group to 16 rows, and update online-softmax statistics.
   5. Unpack the matching INT4 V tile once, accumulate PV with `tl.dot`, then normalize and store BF16 output.
-- **Supported modes**: Atlas A2 and Atlas A3. Hardware verification is pending. The current MixKV INT4 gather-plus-FIA path remains the production fallback.
+- **Supported modes**: Atlas A2 and Atlas A3. Hardware verification is pending. The current MixKV INT4 gather-plus-FIA path remains the production fallback. The fused kernel is frozen as a speed path. Quality work uses group-32 scales; the engine page layout still stores one scale per token and KV head.
 
 ## Parameters
 
