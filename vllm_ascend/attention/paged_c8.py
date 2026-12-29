@@ -6,6 +6,10 @@
 import torch
 
 C8_NZ_LANE = 32
+# Native GQA FIA uses 128-token kernel pages. A 640-token manager/GDN block
+# therefore expands to five kernel pages; FIA is never given a 640-token page.
+C8_KERNEL_BLOCK_SIZE = 128
+C8_FIA_MAX_PAGE_SIZE = 512
 
 
 def c8_nz_view(cache, num_kv_heads, head_size, block_size):
@@ -27,6 +31,87 @@ def write_c8_pages(key, value, key_pages, value_pages, slots):
         value_cache=value_pages,
         slot_mapping=slots,
     )
+
+
+def write_c8_nd_pages(key, value, key_pages, value_pages, slots):
+    """Scatter INT8 ND rows into ``[pages, block, kv_heads * head]`` pages.
+
+    Probe-only device ``index_copy_``. This is not the final CANN kernel.
+    ``npu_scatter_pa_kv_cache`` NZ mode expects 5D pages, and Norm mode is the
+    BF16 ND path; INT8 ND scatter through that op is unverified on 910B.
+    """
+    key_rows = key.reshape(key.shape[0], -1).to(dtype=torch.int8)
+    value_rows = value.reshape(value.shape[0], -1).to(dtype=torch.int8)
+    slot_index = slots.to(dtype=torch.int64)
+    key_pages.flatten(0, 1).index_copy_(0, slot_index, key_rows)
+    value_pages.flatten(0, 1).index_copy_(0, slot_index, value_rows)
+
+
+def kernel_pages_per_logical_block(logical_block_size: int, kernel_block_size: int = C8_KERNEL_BLOCK_SIZE) -> int:
+    """Return how many FIA kernel pages sit inside one manager/GDN logical block."""
+    if logical_block_size <= 0 or kernel_block_size <= 0 or logical_block_size % kernel_block_size:
+        raise ValueError(
+            "Logical block size must be a positive multiple of the kernel page size: "
+            f"logical={logical_block_size}, kernel={kernel_block_size}."
+        )
+    if kernel_block_size > C8_FIA_MAX_PAGE_SIZE:
+        raise ValueError(
+            f"Native FIA kernel pages cannot exceed {C8_FIA_MAX_PAGE_SIZE} tokens, got {kernel_block_size}."
+        )
+    return logical_block_size // kernel_block_size
+
+
+def kernel_pages_owned_by_logical_block(
+    logical_block_id: int, logical_block_size: int, kernel_block_size: int = C8_KERNEL_BLOCK_SIZE
+) -> list[int]:
+    """Kernel pages freed with one logical block, kept grouped for GDN sharing."""
+    pages_per_logical = kernel_pages_per_logical_block(logical_block_size, kernel_block_size)
+    start = int(logical_block_id) * pages_per_logical
+    return list(range(start, start + pages_per_logical))
+
+
+def expand_logical_block_table(
+    logical_table: torch.Tensor,
+    logical_block_size: int,
+    seq_lens: list[int],
+    kernel_block_size: int = C8_KERNEL_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Expand a manager block table into 128-token FIA kernel pages.
+
+    Reverse or otherwise non-monotonic logical ids stay grouped: logical block
+    ``L`` always maps to kernel pages ``[L * ratio, ..., L * ratio + ratio - 1]``.
+    Unused tail kernel pages of a short last logical block are omitted from the
+    FIA table. Native FIA is not called with 640-token physical pages.
+    """
+    rows = []
+    max_kernel_pages = 0
+    for row, length in enumerate(seq_lens):
+        used_logical = (int(length) + logical_block_size - 1) // logical_block_size
+        used_kernel = (int(length) + kernel_block_size - 1) // kernel_block_size
+        kernel_ids: list[int] = []
+        for logical_id in logical_table[row, :used_logical].tolist():
+            kernel_ids.extend(kernel_pages_owned_by_logical_block(logical_id, logical_block_size, kernel_block_size))
+        kernel_ids = kernel_ids[:used_kernel]
+        rows.append(kernel_ids)
+        max_kernel_pages = max(max_kernel_pages, len(kernel_ids))
+    table = logical_table.new_zeros((logical_table.shape[0], max_kernel_pages))
+    for row, kernel_ids in enumerate(rows):
+        if kernel_ids:
+            table[row, : len(kernel_ids)] = torch.tensor(kernel_ids, dtype=logical_table.dtype)
+    return table
+
+
+def map_logical_positions_to_kernel_slots(
+    logical_slots: torch.Tensor,
+    logical_block_size: int,
+    kernel_block_size: int = C8_KERNEL_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Map manager slots onto 128-token kernel pages, including cross-page tails."""
+    pages_per_logical = kernel_pages_per_logical_block(logical_block_size, kernel_block_size)
+    logical_ids = torch.div(logical_slots, logical_block_size, rounding_mode="floor")
+    offsets = torch.remainder(logical_slots, logical_block_size)
+    kernel_ids = logical_ids * pages_per_logical + torch.div(offsets, kernel_block_size, rounding_mode="floor")
+    return kernel_ids * kernel_block_size + torch.remainder(offsets, kernel_block_size)
 
 
 def decode_paged_c8(

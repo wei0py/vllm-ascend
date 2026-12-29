@@ -1,7 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Compare native INT8 NZ with BF16 attention or check INT8 ND reads on one Ascend card."""
+"""Compare native INT8 NZ/ND paged attention with BF16 on one Ascend card.
+
+Flags:
+  --int8-kv-layout ND     Use INT8 ND pages ``[pages, block, kv_heads * head]``.
+  --read-only             Time attention-only reads of host-prefilled pages.
+  --check-only            Validate numerics and skip timing.
+  --map-logical-block-size 640
+                          Expand each 640-token manager/GDN block into five
+                          128-token FIA kernel pages. Native FIA is not given
+                          640-token physical pages.
+
+ND attention-only timing may use host-prefilled pages. Decode-step timing
+quantizes the current token with the static per-channel scales and writes it
+with a device ``index_copy_`` probe. That scatter is not the final CANN kernel.
+If 910B FIA still rejects the 16/4/256 INT8 ND shape, keep the engine on the
+existing gather/QDQ path rather than wiring a 640-page FIA call.
+"""
 
 import argparse
 import json
@@ -12,7 +28,17 @@ from itertools import accumulate, product
 
 import torch
 
-from vllm_ascend.attention.paged_c8 import C8_NZ_LANE, c8_nz_view, decode_paged_c8, quantize_c8_rows, write_c8_pages
+from vllm_ascend.attention.paged_c8 import (
+    C8_NZ_LANE,
+    c8_nz_view,
+    decode_paged_c8,
+    expand_logical_block_table,
+    kernel_pages_per_logical_block,
+    map_logical_positions_to_kernel_slots,
+    quantize_c8_rows,
+    write_c8_nd_pages,
+    write_c8_pages,
+)
 
 
 @dataclass
@@ -21,23 +47,41 @@ class PageLayout:
     slots: torch.Tensor
     latest_rows: torch.Tensor
     num_pages: int
+    logical_table: torch.Tensor | None = None
+    logical_block_size: int | None = None
 
 
-def build_page_layout(lengths: list[int], block_size: int) -> PageLayout:
-    page_counts = [(length + block_size - 1) // block_size for length in lengths]
-    num_pages = sum(page_counts)
-    table = torch.zeros((len(lengths), max(page_counts)), dtype=torch.int32)
-    slots = []
-    page_end = num_pages
-    for row, (length, count) in enumerate(zip(lengths, page_counts, strict=True)):
+def build_page_layout(lengths: list[int], block_size: int, logical_block_size: int | None = None) -> PageLayout:
+    manager_block_size = logical_block_size or block_size
+    pages_per_logical = kernel_pages_per_logical_block(manager_block_size, block_size)
+    logical_counts = [(length + manager_block_size - 1) // manager_block_size for length in lengths]
+    num_logical_pages = sum(logical_counts)
+    logical_table = torch.zeros((len(lengths), max(logical_counts)), dtype=torch.int32)
+    logical_slots = []
+    logical_end = num_logical_pages
+    for row, (length, count) in enumerate(zip(lengths, logical_counts, strict=True)):
         # Reverse the physical page order to exercise the block table.
-        pages = torch.arange(page_end - 1, page_end - count - 1, -1)
-        table[row, :count] = pages
+        pages = torch.arange(logical_end - 1, logical_end - count - 1, -1)
+        logical_table[row, :count] = pages.to(dtype=torch.int32)
         positions = torch.arange(length)
-        slots.append(pages[positions // block_size] * block_size + positions % block_size)
-        page_end -= count
+        logical_slots.append(
+            pages[positions // manager_block_size] * manager_block_size + positions % manager_block_size
+        )
+        logical_end -= count
     latest_rows = torch.tensor(list(accumulate(lengths))) - 1
-    return PageLayout(table, torch.cat(slots), latest_rows, num_pages)
+    manager_slots = torch.cat(logical_slots)
+    if pages_per_logical == 1:
+        return PageLayout(logical_table, manager_slots, latest_rows, num_logical_pages)
+    kernel_table = expand_logical_block_table(logical_table, manager_block_size, lengths, block_size)
+    kernel_slots = map_logical_positions_to_kernel_slots(manager_slots, manager_block_size, block_size)
+    return PageLayout(
+        kernel_table,
+        kernel_slots,
+        latest_rows,
+        num_logical_pages * pages_per_logical,
+        logical_table,
+        manager_block_size,
+    )
 
 
 def build_c8_nd_pages(codes: torch.Tensor, layout: PageLayout, block_size: int) -> torch.Tensor:
@@ -92,7 +136,9 @@ def measure_pair(bf16, int8, *, warmup, iterations, rounds):
 
 def allocate_case(args, lengths, npu):
     """Prepare the chosen page layout and validate FIA against same-value controls."""
-    layout = build_page_layout(lengths, args.block_size)
+    # ND pages stay host-prefilled for attention-only A/B. Decode-step writes the
+    # current token on device with the probe index_copy_ scatter.
+    layout = build_page_layout(lengths, args.block_size, getattr(args, "map_logical_block_size", None))
     generator = torch.Generator().manual_seed(args.seed)
     head_shape = (args.kv_heads, args.head_size)
 
@@ -115,7 +161,9 @@ def allocate_case(args, lengths, npu):
     bf16_pages = tuple(torch.zeros(page_shape, dtype=torch.bfloat16, device=query.device) for _ in range(2))
     bf16_views = tuple(page.flatten(2) for page in bf16_pages)
     use_nd = args.int8_kv_layout == "ND"
+    read_only = bool(getattr(args, "read_only", False))
     if use_nd:
+        # Host-prefilled pages isolate attention-only A/B from the write path.
         c8_pages = tuple(build_c8_nd_pages(codes, layout, args.block_size) for codes in (k_codes, v_codes))
     else:
         c8_pages = tuple(
@@ -143,6 +191,9 @@ def allocate_case(args, lengths, npu):
         npu.npu_scatter_pa_kv_cache(
             key=k, value=v, key_cache=bf16_pages[0], value_cache=bf16_pages[1], slot_mapping=slots, cache_mode="Norm"
         )
+
+    def write_bf16_current():
+        write_bf16(k_current, v_current, current_slots)
 
     def read_bf16():
         output, _ = npu.npu_fused_infer_attention_score(
@@ -179,14 +230,21 @@ def allocate_case(args, lengths, npu):
         write_bf16(k_current, v_current, current_slots)
         return read_bf16()
 
-    def step_int8():
+    def quant_write_int8():
+        # Fused static-scale quant plus the current-token page write.
         current_k_codes = quantize_c8_rows(k_current, k_inv, k_offset)
         current_v_codes = quantize_c8_rows(v_current, v_inv, v_offset)
-        write_c8_pages(current_k_codes, current_v_codes, *c8_pages, current_slots)
+        if use_nd:
+            write_c8_nd_pages(current_k_codes, current_v_codes, *c8_pages, current_slots)
+        else:
+            write_c8_pages(current_k_codes, current_v_codes, *c8_pages, current_slots)
+
+    def step_int8():
+        quant_write_int8()
         return read_int8()
 
     if use_nd:
-        native = read_int8().cpu()
+        native = (read_int8() if read_only else step_int8()).cpu()
     else:
         write_c8_pages(
             k_codes.index_select(0, prefix_rows), v_codes.index_select(0, prefix_rows), *c8_pages, prefix_slots
@@ -226,7 +284,9 @@ def allocate_case(args, lengths, npu):
         "int8_page_bytes": sum(page.nbytes for page in c8_pages),
         "int8_read_scale_bytes": k_scale.nbytes + v_scale.nbytes,
     }
-    return read_bf16, read_int8, step_bf16, None if use_nd else step_int8, accuracy, memory
+    decode_step = None if use_nd and read_only else step_int8
+    write_step = None if use_nd and read_only else quant_write_int8
+    return read_bf16, read_int8, step_bf16, decode_step, accuracy, memory, write_bf16_current, write_step
 
 
 def parse_args():
@@ -239,9 +299,24 @@ def parse_args():
     parser.add_argument("--kv-heads", type=int, default=4)
     parser.add_argument("--head-size", type=int, default=256)
     parser.add_argument(
-        "--int8-kv-layout", type=str.upper, choices=("NZ", "ND"), default="NZ", help="Use ND with --check-only."
+        "--int8-kv-layout",
+        type=str.upper,
+        choices=("NZ", "ND"),
+        default="NZ",
+        help="INT8 page layout. ND uses [pages, block, kv_heads * head] pages.",
     )
     parser.add_argument("--check-only", action="store_true", help="Validate paged attention and skip timing.")
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Time attention-only reads. ND may use host-prefilled pages.",
+    )
+    parser.add_argument(
+        "--map-logical-block-size",
+        type=int,
+        default=None,
+        help="Expand each logical manager/GDN block into --block-size FIA kernel pages.",
+    )
     parser.add_argument("--warmup", type=int, default=12)
     parser.add_argument("--iterations", type=int, default=60)
     parser.add_argument("--rounds", type=int, default=4)
@@ -253,8 +328,13 @@ def parse_args():
         parser.error("Use positive shapes and a whole GQA ratio.")
     if args.int8_kv_layout == "NZ" and (args.block_size % C8_NZ_LANE or args.head_size % C8_NZ_LANE):
         parser.error("Use block/head sizes that are multiples of 32 for NZ.")
-    if args.int8_kv_layout == "ND" and not args.check_only:
-        parser.error("INT8 ND requires --check-only because its pages are populated on the host.")
+    if args.map_logical_block_size is not None:
+        try:
+            kernel_pages_per_logical_block(args.map_logical_block_size, args.block_size)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.block_size > 512:
+            parser.error("Native FIA kernel pages cannot exceed 512 tokens; map 640-token blocks onto 128-token pages.")
     if min(args.warmup, args.iterations, args.rounds) < 1:
         parser.error("Use positive warmup, iteration and repeat counts.")
     return args
@@ -279,14 +359,28 @@ def main():
             "head_size": args.head_size,
             "int8_kv_layout": args.int8_kv_layout,
             "check_only": args.check_only,
+            "read_only": args.read_only,
         }
+        if args.map_logical_block_size is not None:
+            layout = build_page_layout(lengths, args.block_size, args.map_logical_block_size)
+            case["logical_block_size"] = args.map_logical_block_size
+            case["kernel_pages_per_logical_block"] = args.map_logical_block_size // args.block_size
+            case["fia_block_size"] = args.block_size
+            case["logical_block_table"] = layout.logical_table.tolist()
+            case["kernel_block_table"] = layout.table.tolist()
+            case["fia_accepts_640_physical_pages"] = False
         if not args.dry_run:
             try:
-                rb, ri, wb, wi, case["accuracy"], case["memory"] = allocate_case(args, lengths, torch_npu)
+                rb, ri, wb, wi, case["accuracy"], case["memory"], write_bf16_current, quant_write = allocate_case(
+                    args, lengths, torch_npu
+                )
                 if not args.check_only:
                     options = dict(warmup=args.warmup, iterations=args.iterations, rounds=args.rounds)
                     case["attention_only"] = measure_pair(rb, ri, **options)
-                    case["decode_step"] = measure_pair(wb, wi, **options)
+                    if args.int8_kv_layout == "ND" and quant_write is not None:
+                        case["quant_write"] = measure_pair(write_bf16_current, quant_write, **options)
+                    if wi is not None:
+                        case["decode_step"] = measure_pair(wb, wi, **options)
             except (RuntimeError, AssertionError) as error:
                 raise RuntimeError(f"Native C8 probe failed for {case}") from error
         print(json.dumps(case), flush=True)
