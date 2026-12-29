@@ -87,11 +87,12 @@ def write_history(caches, history, layout: PageLayout, lengths, formats, block_s
     for row, (length, precision) in enumerate(zip(lengths, formats, strict=True)):
         if length <= 1:
             continue
-        pos = torch.arange(length - 1)
-        pages = table[row, pos // block_size].long()
+        device = caches[0].device
+        pos = torch.arange(length - 1, device=device)
+        pages = table[row, pos // block_size].long().to(device)
         offsets = pos % block_size
         for cache, data in zip(caches, history, strict=True):
-            rows = data[row, : length - 1]
+            rows = data[row, : length - 1].to(device)
             if precision == "bf16":
                 cache[pages, offsets] = rows
             else:
