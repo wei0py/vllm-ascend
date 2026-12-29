@@ -25,6 +25,10 @@ read_int4_pages = _MODULE.read_int4_pages
 write_int4_pages = _MODULE.write_int4_pages
 dequantize_int4_group_rows = _MODULE.dequantize_int4_group_rows
 quantize_int4_group_rows = _MODULE.quantize_int4_group_rows
+dequantize_int4_rows = _MODULE.dequantize_int4_rows
+quantize_int4_rows = _MODULE.quantize_int4_rows
+dequantize_int4_k_per_channel = _MODULE.dequantize_int4_k_per_channel
+quantize_int4_k_per_channel = _MODULE.quantize_int4_k_per_channel
 
 
 @dataclass
@@ -218,6 +222,24 @@ def allocate_case(args, lengths, npu):
         bf16_dense.append(dense_reference(query[row], key[start:end], value[start:end]))
     group_out = torch.stack(group_dense)
     bf16_ref = torch.stack(bf16_dense)
+    row_k, row_k_scale = quantize_int4_rows(key)
+    row_v, row_v_scale = quantize_int4_rows(value)
+    restored_row_k = dequantize_int4_rows(row_k, row_k_scale)
+    restored_row_v = dequantize_int4_rows(row_v, row_v_scale)
+    channel_k, channel_k_scale = quantize_int4_k_per_channel(key)
+    restored_channel_k = dequantize_int4_k_per_channel(channel_k, channel_k_scale)
+
+    def attention_l2(restored_key, restored_value):
+        outputs = []
+        for row in range(len(lengths)):
+            start, end = offsets[row : row + 2]
+            outputs.append(dense_reference(query[row], restored_key[start:end], restored_value[start:end]))
+        stacked = torch.stack(outputs)
+        return (stacked.float() - bf16_ref.float()).norm().item() / max(bf16_ref.float().norm().item(), 1e-8)
+
+    k_only_l2 = attention_l2(restored_row_k, value)
+    v_only_l2 = attention_l2(key, restored_row_v)
+    channel_l2 = attention_l2(restored_channel_k, restored_row_v)
     accuracy = {
         "max_abs_cpu_ref_vs_dense_int4": (cpu_ref.float() - dense_out.float()).abs().max().item(),
         "max_abs_gather_vs_dense_int4": (gather_out.float() - dense_out.float()).abs().max().item(),
@@ -226,6 +248,9 @@ def allocate_case(args, lengths, npu):
         / max(bf16_out.float().norm().item(), 1e-8),
         "relative_l2_group32_vs_bf16": (group_out.float() - bf16_ref.float()).norm().item()
         / max(bf16_ref.float().norm().item(), 1e-8),
+        "relative_l2_k_only_vs_bf16": k_only_l2,
+        "relative_l2_v_only_vs_bf16": v_only_l2,
+        "relative_l2_k_channel_v_token_vs_bf16": channel_l2,
         "speed_path_frozen": True,
     }
     memory = page_memory(layout.num_pages, args.block_size, args.kv_heads, args.head_size)

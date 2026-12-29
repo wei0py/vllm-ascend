@@ -9,12 +9,14 @@ import torch
 from vllm_ascend.ops.triton import int4_paged_decode as int4_decode
 from vllm_ascend.ops.triton.int4_paged_decode import (
     dequantize_int4_group_rows,
+    dequantize_int4_k_per_channel,
     dequantize_int4_rows,
     fused_int4_paged_decode,
     int4_page_views,
     int4_paged_decode_attention,
     pack_int4_codes,
     quantize_int4_group_rows,
+    quantize_int4_k_per_channel,
     quantize_int4_rows,
     read_int4_pages,
     unpack_int4_codes,
@@ -79,6 +81,17 @@ def test_group32_scales_restore_closer_than_one_scale_per_head():
     group_error = (group_restored.float() - data.float()).norm()
     assert group_scale.shape == (4, 2, 8)
     assert group_error < row_error
+
+
+def test_k_per_channel_scale_follows_the_channel_outlier():
+    data = torch.zeros((4, 1, 8), dtype=torch.bfloat16)
+    data[:, 0, 0] = torch.tensor([1.0, -2.0, 3.0, -4.0])
+    data[:, 0, 1] = 0.25
+    packed, scale = quantize_int4_k_per_channel(data)
+    restored = dequantize_int4_k_per_channel(packed, scale)
+    assert scale.shape == (1, 8)
+    assert scale[0, 0] > scale[0, 1]
+    torch.testing.assert_close(restored[:, 0, 1].float(), data[:, 0, 1].float(), rtol=0.2, atol=0.05)
 
 
 def test_zero_row_uses_tiny_scale_and_restores_zeros():

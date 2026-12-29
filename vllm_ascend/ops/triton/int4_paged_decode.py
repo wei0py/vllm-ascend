@@ -82,6 +82,19 @@ def quantize_int4_group_rows(data: torch.Tensor, group_size: int = INT4_GROUP) -
     return pack_int4_codes(quantized.flatten(-2)), scale.squeeze(-1)
 
 
+def quantize_int4_k_per_channel(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """K INT4 with one scale per KV head and channel, shared across tokens."""
+    values = data.float()
+    scale = (values.abs().amax(dim=0, keepdim=True) / INT4_QMAX).clamp_min(_FP32_TINY)
+    quantized = (values / scale).round().clamp(-INT4_QMAX, INT4_QMAX)
+    return pack_int4_codes(quantized), scale.squeeze(0)
+
+
+def dequantize_int4_k_per_channel(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    codes = unpack_int4_codes(packed).to(torch.float32)
+    return (codes * scales.to(torch.float32)).to(torch.bfloat16)
+
+
 def dequantize_int4_group_rows(packed: torch.Tensor, scales: torch.Tensor, group_size: int = INT4_GROUP) -> torch.Tensor:
     """Restore BF16 rows from group-scaled INT4 codes."""
     codes = unpack_int4_codes(packed).to(torch.float32).reshape(*packed.shape[:-1], -1, group_size)
