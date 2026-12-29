@@ -25,11 +25,14 @@ from vllm_ascend.ops.triton.mixed_kv_decode import gather_decode_kv, quantize_de
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
-@pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("fuse_write", [False, True])
-@pytest.mark.parametrize(("batch_size", "tile_size"), [(4, READ_TILE), (16, READ_TILE), (16, 32)])
+@pytest.mark.parametrize(
+    ("hnd", "batch_size", "tile_size", "int8_nd"),
+    [(hnd, count, tile, False) for hnd in (False, True) for count, tile in ((4, READ_TILE), (16, READ_TILE), (16, 32))]
+    + [(False, 16, 32, True)],
+)
 @torch.inference_mode()
-def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, batch_size, tile_size):
+def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, batch_size, tile_size, int8_nd):
     # Qwen3.5-4B cache geometry. Exercise a partial tile, a page boundary,
     # non-monotonic page IDs, and different quantization in the same launch.
     block_size = 640
@@ -97,7 +100,13 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, batch_size,
             new_rows.append((pages, offsets, new, fmt))
         # Start the cache at a nonzero allocation offset as in hybrid arenas.
         backing = cache.transpose(1, 2) if hnd else cache
-        device_cache = torch.cat((torch.zeros_like(backing[:1]), backing)).npu()[1:]
+        if int8_nd:
+            # Include a gap between physical pages to exercise page pitches.
+            padded = torch.empty((backing.shape[0] * 2, *backing.shape[1:]), dtype=backing.dtype)
+            padded[1::2].copy_(backing)
+            device_cache = padded.npu()[1::2]
+        else:
+            device_cache = torch.cat((torch.zeros_like(backing[:1]), backing)).npu()[1:]
         device_caches.append(device_cache.transpose(1, 2) if hnd else device_cache)
         for pages, offsets, new, fmt in new_rows:
             if fmt == "bf16":
@@ -122,6 +131,7 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write, batch_size,
         slots=metadata.slot_mapping if fuse_write else None,
         tile_size=tile_size,
         poison_output=True,
+        int8_nd=int8_nd,
     )
     for actual, expected in zip(actual_outputs, expected_outputs, strict=True):
         assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))

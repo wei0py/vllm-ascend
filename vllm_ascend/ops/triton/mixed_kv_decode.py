@@ -204,6 +204,97 @@ def _gather_mixed_kv(
                 tl.store(values_out_ptr + current_dest, new_value)
 
 
+@triton.jit
+def _restore_nd_int8_block(codes_ptr, scale_ptr, out_ptr, rows, offset, ROWS: tl.constexpr, DIM: tl.constexpr):
+    # Each adjacent token/head starts a new fixed-width cache row. Only its
+    # payload is read, and restored rows are written to a contiguous TND span.
+    codes_block = tl.make_block_ptr(codes_ptr, (rows, DIM), (2 * DIM, 1), (offset, 0), (ROWS, DIM), (1, 0))
+    scale_block = tl.make_block_ptr(scale_ptr, (rows,), (DIM // 2,), (offset,), (ROWS,), (0,))
+    out_block = tl.make_block_ptr(out_ptr, (rows, DIM), (DIM, 1), (offset, 0), (ROWS, DIM), (1, 0))
+    codes = tl.load(codes_block, boundary_check=(0,), padding_option="zero").to(tl.float32)
+    scale = tl.load(scale_block, boundary_check=(0,), padding_option="zero")
+    tl.store(out_block, (codes * scale[:, None]).to(tl.bfloat16), boundary_check=(0,))
+
+
+@triton.jit(do_not_specialize=["num_tiles"])
+def _gather_nd_int8_kv(
+    key_cache_ptr,
+    key_codes_ptr,
+    key_scale_ptr,
+    value_cache_ptr,
+    value_codes_ptr,
+    value_scale_ptr,
+    table_ptr,
+    descriptors_ptr,
+    keys_out_ptr,
+    values_out_ptr,
+    key_ptr,
+    value_ptr,
+    slots_ptr,
+    num_tiles,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+    CACHE_PAGE_STRIDE: tl.constexpr,
+    DESC_WIDTH: tl.constexpr,
+    ROWS: tl.constexpr,
+    WRITE_CURRENT: tl.constexpr,
+    INPUT_TOKEN_STRIDE: tl.constexpr,
+    INPUT_HEAD_STRIDE: tl.constexpr,
+):
+    cols = tl.arange(0, DIM)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        descriptor = descriptors_ptr + tile * DESC_WIDTH
+        request = tl.load(descriptor)
+        start = tl.load(descriptor + 1)
+        length = tl.load(descriptor + 2)
+        out_start = tl.load(descriptor + 3).to(tl.int64) * HEADS * DIM
+        if WRITE_CURRENT:
+            current = tl.load(descriptor + 5)
+            # The planner marks the last visible token as the current row.
+            rows = tl.where(current >= 0, current, length) * HEADS
+        else:
+            rows = length * HEADS
+        page = tl.load(table_ptr + request * TABLE_STRIDE + start // BLOCK_SIZE).to(tl.int64)
+        src_start = page * CACHE_PAGE_STRIDE + start % BLOCK_SIZE * HEADS * DIM
+        for offset in range(0, rows, ROWS):
+            _restore_nd_int8_block(
+                key_codes_ptr + src_start * 2,
+                key_scale_ptr + src_start // 2,
+                keys_out_ptr + out_start,
+                rows,
+                offset,
+                ROWS,
+                DIM,
+            )
+            _restore_nd_int8_block(
+                value_codes_ptr + src_start * 2,
+                value_scale_ptr + src_start // 2,
+                values_out_ptr + out_start,
+                rows,
+                offset,
+                ROWS,
+                DIM,
+            )
+        if WRITE_CURRENT:
+            if current >= 0:
+                slot = tl.load(slots_ptr + request).to(tl.int64)
+                cache_start = slot // BLOCK_SIZE * CACHE_PAGE_STRIDE + slot % BLOCK_SIZE * HEADS * DIM
+                for head in range(HEADS):
+                    row = cache_start + head * DIM
+                    src = request * INPUT_TOKEN_STRIDE + head * INPUT_HEAD_STRIDE + cols
+                    dest = out_start + (current * HEADS + head) * DIM + cols
+                    new_key = _append_current(
+                        key_cache_ptr, key_codes_ptr, key_scale_ptr, row, tl.load(key_ptr + src), 1, DIM
+                    )
+                    tl.store(keys_out_ptr + dest, new_key)
+                    new_value = _append_current(
+                        value_cache_ptr, value_codes_ptr, value_scale_ptr, row, tl.load(value_ptr + src), 1, DIM
+                    )
+                    tl.store(values_out_ptr + dest, new_value)
+
+
 def gather_decode_kv(
     caches,
     quantized_views,
@@ -215,6 +306,7 @@ def gather_decode_kv(
     slots=None,
     tile_size=READ_TILE,
     poison_output=False,
+    int8_nd=False,
 ):
     """Gather fixed pages into BF16 TND, optionally appending the current K/V rows."""
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
@@ -229,8 +321,7 @@ def gather_decode_kv(
     write_current = current_kv is not None
     key, value = current_kv if write_current else (None, None)
     input_strides = key.stride()[:2] if key is not None else (0, 0)
-    tasks = descriptors.shape[0] * heads
-    _gather_mixed_kv[(min(get_vectorcore_num(), tasks),)](
+    pointers = (
         key_cache,
         *quantized_views[0],
         value_cache,
@@ -242,16 +333,33 @@ def gather_decode_kv(
         key,
         value,
         slots,
-        tasks,
-        heads,
-        head_size,
-        key_cache.shape[1],
-        table.stride(0),
-        *key_cache.stride()[:3],
-        READ_TILE,
-        DESCRIPTOR_WIDTH,
-        tile_size > READ_TILE,
-        write_current,
-        *input_strides,
     )
+    geometry = (heads, head_size, key_cache.shape[1], table.stride(0))
+    tiles = descriptors.shape[0]
+    cores = get_vectorcore_num()
+    if int8_nd:
+        rows = min(64, 8192 // head_size)
+        _gather_nd_int8_kv[(min(cores, tiles),)](
+            *pointers,
+            tiles,
+            *geometry,
+            key_cache.stride(0),
+            DESCRIPTOR_WIDTH,
+            rows,
+            write_current,
+            *input_strides,
+        )
+    else:
+        tasks = tiles * heads
+        _gather_mixed_kv[(min(cores, tasks),)](
+            *pointers,
+            tasks,
+            *geometry,
+            *key_cache.stride()[:3],
+            READ_TILE,
+            DESCRIPTOR_WIDTH,
+            tile_size > READ_TILE,
+            write_current,
+            *input_strides,
+        )
     return keys, values

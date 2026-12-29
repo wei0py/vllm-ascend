@@ -89,10 +89,12 @@ class MixedKVStep:
     fuse_decode_kv: bool = False
     fuse_decode_kv_write: bool = False
     fuse_decode_int8_wide: bool = False
+    fuse_decode_int8_nd: bool = False
     fused_decode_plans: dict[tuple[int, int], FusedDecodePlan | None] = field(default_factory=dict)
     fused_kv_layers: int = 0
     fused_kv_write_layers: int = 0
     fused_kv_int8_wide_layers: int = 0
+    fused_kv_int8_nd_layers: int = 0
     verify_fused_decode_kv: bool = False
     verified_fused_kv_layers: int = 0
     paged_qdq: bool = False
@@ -493,6 +495,11 @@ def _fused_decode_tile_size(step: MixedKVStep, block_size: int, head_size: int) 
     return READ_TILE
 
 
+def _has_contiguous_nd_rows(cache: torch.Tensor) -> bool:
+    heads, dim = cache.shape[2:]
+    return cache.stride()[1:] == (heads * dim, dim, 1)
+
+
 def _write_fused_decode(key, value, caches, plan):
     count = len(plan.query_ends)
     for batch in plan.writes:
@@ -671,6 +678,8 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
             step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, tile_size)
         if (fused := step.fused_decode_plans[plan_key]) is not None:
             count = len(fused.query_ends)
+            wide_int8 = fused.tile_size > READ_TILE
+            int8_nd = wide_int8 and step.fuse_decode_int8_nd and _has_contiguous_nd_rows(caches[0])
             if not step.fuse_decode_kv_write:
                 _write_fused_decode(key, value, caches, fused)
             keys, values = gather_decode_kv(
@@ -683,6 +692,7 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
                 slots=metadata.slot_mapping if step.fuse_decode_kv_write else None,
                 tile_size=fused.tile_size,
                 poison_output=step.verify_fused_decode_kv,
+                int8_nd=int8_nd,
             )
             if step.verify_fused_decode_kv:
                 if step.fuse_decode_kv_write:
@@ -698,7 +708,8 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
                 output.index_copy_(0, rows, result)
             if step.executed_formats is not None:
                 step.fused_kv_write_layers += int(step.fuse_decode_kv_write)
-                step.fused_kv_int8_wide_layers += int(fused.tile_size > READ_TILE)
+                step.fused_kv_int8_wide_layers += int(wide_int8)
+                step.fused_kv_int8_nd_layers += int(int8_nd)
             _record_attention(step, fused.precisions, 1, fused=True)
             return output
     if plan_key not in step.plans:

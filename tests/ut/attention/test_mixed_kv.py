@@ -11,6 +11,7 @@ from vllm_ascend.attention import mixed_kv
 from vllm_ascend.attention.mixed_kv import (
     MixedKVStep,
     _fused_decode_tile_size,
+    _has_contiguous_nd_rows,
     _make_fused_decode_plan,
     forward_mixed_kv,
     prepare_paged_qdq,
@@ -48,6 +49,13 @@ def test_wide_decode_tile_requires_large_uniform_int8_batch(
     formats[ids[-1]] = last_format
     step = MixedKVStep(ids, formats, ids, fuse_decode_int8_wide=enabled)
     assert _fused_decode_tile_size(step, block_size, head_size) == expected
+
+
+def test_int8_nd_gather_accepts_page_stride_padding_and_rejects_hnd_rows():
+    cache = torch.empty((4, 16, 4, 64), dtype=torch.bfloat16)[1::2]
+    assert _has_contiguous_nd_rows(cache)
+    hnd = torch.empty((4, 4, 16, 64), dtype=torch.bfloat16).transpose(1, 2)
+    assert not _has_contiguous_nd_rows(hnd)
 
 
 def test_fused_decode_plan_matches_reference_order_and_skips_conversion():
@@ -216,10 +224,11 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
     baseline_caches = tuple(cache.clone() for cache in caches)
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
 
-    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots, tile_size, poison_output):
+    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots, tile_size, poison_output, int8_nd):
         assert (current_kv is not None) == fuse_write
         assert tile_size == 16
         assert poison_output == verify
+        assert not int8_nd
         tiles = descriptors.tolist()
         if fuse_write:
             for request, _, _, _, code, current in tiles:

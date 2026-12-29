@@ -56,6 +56,7 @@ def probe(args):
                 "fuse_decode_kv": args.fuse_decode_kv,
                 "fuse_decode_kv_write": args.fuse_decode_kv_write,
                 "fuse_decode_int8_wide": args.fuse_decode_int8_wide,
+                "fuse_decode_int8_nd": args.fuse_decode_int8_nd,
                 "verify_fused_decode_kv": args.fuse_decode_kv,
                 "paged_qdq": args.paged_qdq,
                 "downshift_watermark": 0.0,
@@ -152,6 +153,7 @@ def verify(
     fuse_decode_kv=False,
     fuse_decode_kv_write=False,
     fuse_decode_int8_wide=False,
+    fuse_decode_int8_nd=False,
     pure_int8_c16=False,
     paged_qdq=False,
 ):
@@ -247,6 +249,11 @@ def verify(
                                 raise SystemExit(
                                     f"Expected {expected_wide_layers} wide INT8 layers in forward {forward_id}"
                                 )
+                            expected_nd_layers = expected if fuse_decode_int8_nd else 0
+                            if record.get("fused_kv_int8_nd_layers", 0) != expected_nd_layers:
+                                raise SystemExit(
+                                    f"Expected {expected_nd_layers} ND INT8 layers in forward {forward_id}"
+                                )
                         if record.get("verified_fused_kv_layers") != expected:
                             raise SystemExit(
                                 f"Missing bitwise K/V validation in forward {forward_id}. "
@@ -302,6 +309,7 @@ def main():
     parser.add_argument("--fuse-decode-kv-write", action="store_true", help="Verify fused current KV cache writes")
     parser.add_argument("--pure-int8-c16", action="store_true", help="Run the offline batch of 16 INT8 requests")
     parser.add_argument("--fuse-decode-int8-wide", action="store_true", help="Verify wide tiles with 16 INT8 requests")
+    parser.add_argument("--fuse-decode-int8-nd", action="store_true", help="Verify INT8 block IO on ND cache rows")
     parser.add_argument("--paged-qdq", action="store_true", help="Verify mixed QDQ writes with native BF16 paging")
     parser.add_argument(
         "--check-capacity", action="store_true", help="Require mixed decode beyond a 16-page BF16 budget"
@@ -318,6 +326,8 @@ def main():
         parser.error("--fuse-decode-kv requires --optimize-decode and fixed pages")
     if args.fuse_decode_kv_write and not args.fuse_decode_kv:
         parser.error("--fuse-decode-kv-write requires --fuse-decode-kv")
+    if args.fuse_decode_int8_nd and not args.fuse_decode_int8_wide:
+        parser.error("--fuse-decode-int8-nd requires --fuse-decode-int8-wide")
     args.pure_int8_c16 = args.pure_int8_c16 or args.fuse_decode_int8_wide
     if args.pure_int8_c16 and (not args.fuse_decode_kv or args.base_url or args.mode != "int8"):
         parser.error("the INT8 c16 probe requires offline --mode int8 and --fuse-decode-kv")
@@ -372,6 +382,7 @@ def main():
         fuse_decode_kv=args.fuse_decode_kv,
         fuse_decode_kv_write=args.fuse_decode_kv_write,
         fuse_decode_int8_wide=args.fuse_decode_int8_wide,
+        fuse_decode_int8_nd=args.fuse_decode_int8_nd,
         pure_int8_c16=args.pure_int8_c16,
         paged_qdq=args.paged_qdq,
     )
