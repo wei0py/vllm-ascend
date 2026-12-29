@@ -8,11 +8,11 @@
     - Each token and KV head stores `scale = max(max(abs(x)) / 7, tiny_fp32)`. Restore is `fp32(code) * scale`.
     - Decode attention is grouped-query softmax: `softmax((Q K^T) / sqrt(dim)) V`.
 - **Algorithm flow** (processed row by row, independently):
-  1. Launch one program per query head, striding across vector cores.
-  2. Load the BF16 query row and the request sequence length.
-  3. Walk the KV history in 16-token tiles. For each tile, resolve pages through the block table, unpack INT4 K, restore one on-chip tile, and compute QK scores.
-  4. Update online-softmax statistics, unpack the matching INT4 V tile, and accumulate PV.
-  5. Normalize the FP32 accumulator and store BF16 output.
+  1. Launch one program per KV head, striding across vector cores.
+  2. Load the GQA group of BF16 query rows and the request sequence length.
+  3. Walk the KV history in 16-token tiles. For each tile, resolve pages through the block table and unpack INT4 K once.
+  4. Score every query head in the group against that K tile and update each head's online-softmax statistics.
+  5. Unpack the matching INT4 V tile once, accumulate PV for the group, then normalize and store BF16 output.
 - **Supported modes**: Atlas A2 and Atlas A3. Hardware verification is pending. The current MixKV INT4 gather-plus-FIA path remains the production fallback.
 
 ## Parameters
