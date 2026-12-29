@@ -178,7 +178,7 @@ def make_plan(ids, formats, lengths, table, slots, block_size, device):
     )
     choices = {request_id: (fmt, False) for request_id, fmt in zip(ids, formats, strict=True)}
     plan = _make_fused_decode_plan(
-        MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, tile_size=16
+        MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, decode_read_tile(block_size)
     )
     if plan is None:
         raise RuntimeError("Fused MixKV decode plan rejected the probe batch.")
@@ -275,7 +275,7 @@ def expected_history_reads(plan):
 
 def allocate_case(args, case, npu):
     """Prefill history pages, then append the current token on each write path."""
-    from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, append_decode_kv, gather_decode_kv
+    from vllm_ascend.ops.triton.mixed_kv_decode import append_decode_kv, decode_read_tile, gather_decode_kv
 
     device = torch.device("npu", args.device)
     lengths = case["lengths"]
@@ -393,7 +393,7 @@ def allocate_case(args, case, npu):
 
     case["history_reads"] = history_reads
     case["kv_tokens"] = plan.kv_ends[-1]
-    case["read_tile"] = READ_TILE
+    case["read_tile"] = decode_read_tile(block_size)
     case["accuracy"] = {
         "cache_bytes_match_reference": True,
         "gathered_kv_match_reference": True,

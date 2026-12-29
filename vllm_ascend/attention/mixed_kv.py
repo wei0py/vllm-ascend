@@ -637,10 +637,12 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         and len(step.decode_request_ids) == len(step.request_ids)
         and _fused_decode_layout(key, value, caches, metadata)
     ):
-        from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv
+        from vllm_ascend.ops.triton.mixed_kv_decode import decode_read_tile, gather_decode_kv
 
         if plan_key not in step.fused_decode_plans:
-            step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, READ_TILE)
+            step.fused_decode_plans[plan_key] = _make_fused_decode_plan(
+                step, metadata, block_size, decode_read_tile(block_size)
+            )
         if (fused := step.fused_decode_plans[plan_key]) is not None:
             count = len(fused.query_ends)
             if not step.fuse_decode_kv_write:

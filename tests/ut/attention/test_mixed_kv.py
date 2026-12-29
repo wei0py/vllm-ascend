@@ -217,7 +217,7 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write
             outputs[1][0].fill_(123)
         return outputs
 
-    fake_triton = SimpleNamespace(READ_TILE=16, gather_decode_kv=gather)
+    fake_triton = SimpleNamespace(decode_read_tile=lambda _block: 16, gather_decode_kv=gather)
     with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fused_infer_attention_score=_reference_fia)}):
         baseline = MixedKVStep(ids, params, ids, optimize_decode=True)
         expected = forward_mixed_kv(

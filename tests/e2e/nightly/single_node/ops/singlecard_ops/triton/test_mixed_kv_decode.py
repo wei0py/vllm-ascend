@@ -18,7 +18,12 @@ from vllm_ascend.attention.mixed_kv import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, append_decode_kv, gather_decode_kv, quantize_dequantize_kv
+from vllm_ascend.ops.triton.mixed_kv_decode import (
+    append_decode_kv,
+    decode_read_tile,
+    gather_decode_kv,
+    quantize_dequantize_kv,
+)
 
 
 @pytest.mark.skipif(
@@ -44,7 +49,9 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write):
         actual_seq_lengths_q=list(range(1, len(ids) + 1)),
         seq_lens_list=lengths,
     )
-    plan = _make_fused_decode_plan(MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, READ_TILE)
+    plan = _make_fused_decode_plan(
+        MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, decode_read_tile(block_size)
+    )
     assert plan is not None
 
     generator = torch.Generator().manual_seed(47)
@@ -128,7 +135,9 @@ def test_write_only_append_matches_reference_cache_bytes(hnd):
         actual_seq_lengths_q=list(range(1, len(ids) + 1)),
         seq_lens_list=lengths,
     )
-    plan = _make_fused_decode_plan(MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, READ_TILE)
+    plan = _make_fused_decode_plan(
+        MixedKVStep(ids, choices, decode_request_ids=ids), metadata, block_size, decode_read_tile(block_size)
+    )
     generator = torch.Generator().manual_seed(47)
     shape = (6, heads, block_size, head_size) if hnd else (6, block_size, heads, head_size)
     inputs = torch.randint(-12, 13, (2, len(ids), heads, head_size), generator=generator).to(torch.bfloat16) / 2

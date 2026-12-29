@@ -7,6 +7,12 @@ from vllm.triton_utils import tl, triton
 
 DESCRIPTOR_WIDTH = 6
 READ_TILE = 16
+WIDE_READ_TILE = 32
+
+
+def decode_read_tile(block_size: int) -> int:
+    """Use a 32-token history tile when the page size allows it."""
+    return WIDE_READ_TILE if block_size % WIDE_READ_TILE == 0 else READ_TILE
 
 
 @triton.jit
@@ -148,7 +154,7 @@ def _gather_mixed_kv(
         if WRITE_CURRENT:
             current = tl.load(descriptor + 5)
             valid = valid & (token != current)
-        # READ_TILE divides the cache page, so the tile needs one block ID.
+        # The history tile divides the cache page, so the tile needs one block ID.
         page = tl.load(table_ptr + request * TABLE_STRIDE + start // BLOCK_SIZE).to(tl.int64)
         row = page * CACHE_PAGE_STRIDE + (start % BLOCK_SIZE + token) * CACHE_TOKEN_STRIDE
         row += head * CACHE_HEAD_STRIDE
@@ -256,6 +262,7 @@ def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens, *, 
     write_current = current_kv is not None
     key, value = current_kv if write_current else (None, None)
     input_strides = key.stride()[:2] if key is not None else (0, 0)
+    tile = decode_read_tile(key_cache.shape[1])
     tasks = descriptors.shape[0] * heads
     _gather_mixed_kv[(min(get_vectorcore_num(), tasks),)](
         key_cache,
@@ -275,7 +282,7 @@ def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens, *, 
         key_cache.shape[1],
         table.stride(0),
         *key_cache.stride()[:3],
-        READ_TILE,
+        tile,
         DESCRIPTOR_WIDTH,
         write_current,
         *input_strides,

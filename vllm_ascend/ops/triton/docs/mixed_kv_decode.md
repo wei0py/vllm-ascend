@@ -23,7 +23,7 @@
 
 ## Constraints
 
-Eager single-token decode, full causal attention, fixed pages, head dimension 64, 128 or 256, and page size divisible by 16. The resident format must be stable for the step. Page placement, INT4 nibble order and scale offsets match the fixed-page reference. Runtime heads and context lengths share the same kernels for a given layout. First-use JIT compilation must be excluded from timing.
+Eager single-token decode, full causal attention, fixed pages, head dimension 64, 128 or 256, and page size divisible by 16. History tiles are 32 tokens when the page size is divisible by 32, otherwise 16. The resident format must be stable for the step. Page placement, INT4 nibble order and scale offsets match the fixed-page reference. Runtime heads and context lengths share the same kernels for a given layout. First-use JIT compilation must be excluded from timing.
 
 ## Origin and differences
 
