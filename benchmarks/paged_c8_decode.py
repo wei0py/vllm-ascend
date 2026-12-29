@@ -26,7 +26,7 @@ import statistics
 import tempfile
 import time
 from dataclasses import dataclass
-from itertools import accumulate, product
+from itertools import accumulate, pairwise, product
 from pathlib import Path
 
 import torch
@@ -189,15 +189,19 @@ def marginal_bandwidth(previous, current):
     bf16_gbps = gbps(bf16_bytes, bf16_us)
     int8_gbps = gbps(int8_bytes, int8_us)
     above_peak = any(value is not None and value > HBM_PEAK_GBPS for value in (bf16_gbps, int8_gbps))
+    invalid = bf16_us <= 0 or int8_us <= 0 or above_peak
     return {
         "from_context": previous["context"],
         "to_context": current["context"],
         "bf16_bytes": bf16_bytes,
         "int8_bytes": int8_bytes,
-        "bf16_gbps": bf16_gbps,
-        "int8_gbps": int8_gbps,
+        "bf16_delta_us": bf16_us,
+        "int8_delta_us": int8_us,
+        "bf16_gbps": None if invalid else bf16_gbps,
+        "int8_gbps": None if invalid else int8_gbps,
         "above_peak": above_peak,
-        "floor_limited": floor or above_peak,
+        "invalid": invalid,
+        "floor_limited": floor or above_peak or invalid,
     }
 
 
@@ -540,6 +544,30 @@ def allocate_case(args, lengths, npu):
     sentinel = None
     if use_nd and query.device.type == "npu":
         sentinel = check_history_sentinel(read_int8, c8_pages[0], c8_pages[1], block_table)
+
+    def read_int8_groups(groups):
+        if len(lengths) % groups:
+            raise ValueError("Batch split needs a request count divisible by the group count.")
+        width = len(lengths) // groups
+        outputs = []
+        for group in range(groups):
+            rows = slice(group * width, (group + 1) * width)
+            outputs.append(
+                decode_paged_c8(
+                    query_bnsd[rows],
+                    *c8_pages,
+                    k_ascend_scale,
+                    v_ascend_scale,
+                    block_table[rows],
+                    lengths[rows],
+                    num_heads=args.heads,
+                    num_kv_heads=args.kv_heads,
+                    block_size=args.block_size,
+                    softmax_scale=score_scale,
+                )
+            )
+        return torch.cat(outputs, dim=0)
+
     return (
         read_bf16,
         read_int8,
@@ -552,6 +580,7 @@ def allocate_case(args, lengths, npu):
         timed_reads,
         workspaces,
         sentinel,
+        read_int8_groups,
     )
 
 
@@ -599,15 +628,25 @@ def parse_args():
         action="store_true",
         help="Run c32/2048, c8/4096 and c16/2560 to see whether the INT8 cliff follows context or total bytes.",
     )
+    parser.add_argument(
+        "--batch-split",
+        action="store_true",
+        help="Time c16/16384 as 1, 2, 4 and 8 request groups on the same INT8 pages.",
+    )
     args = parser.parse_args()
-    if args.cliff_scan and args.discriminant:
-        parser.error("Use either --cliff-scan or --discriminant.")
+    if sum(bool(flag) for flag in (args.cliff_scan, args.discriminant, args.batch_split)) > 1:
+        parser.error("Use only one of --cliff-scan, --discriminant or --batch-split.")
     if args.cliff_scan:
         args.batch_sizes = [16]
         args.contexts = [1024, 1536, 2048, 2560, 3072, 4096]
         args.read_only = True
         args.int8_kv_layout = "ND"
     if args.discriminant:
+        args.read_only = True
+        args.int8_kv_layout = "ND"
+    if args.batch_split:
+        args.batch_sizes = [16]
+        args.contexts = [16384]
         args.read_only = True
         args.int8_kv_layout = "ND"
     dims = [*args.batch_sizes, *args.contexts, args.block_size, args.heads, args.kv_heads, args.head_size]
@@ -666,6 +705,7 @@ def main():
                 )
                 case["fia_workspace_bytes"] = workspaces
                 case["history_sentinel"] = allocated[10]
+                read_int8_groups = allocated[11]
                 if not args.check_only:
                     options = dict(warmup=args.warmup, iterations=args.iterations, rounds=args.rounds)
                     case["attention_only"] = measure_pair(rb, ri, **options)
@@ -680,6 +720,22 @@ def main():
                         case["bandwidth_bnsd"]["path"] = "workspace_bnsd"
                     if args.profile_fia:
                         case["fia_profile"] = profile_fia_kernels(ri)
+                    if args.batch_split:
+                        baseline = ri().detach().clone()
+                        splits = []
+                        for groups in (1, 2, 4, 8):
+                            output = read_int8_groups(groups)
+                            torch.testing.assert_close(output.float(), baseline.float(), rtol=0.04, atol=0.02)
+                            splits.append(
+                                {
+                                    "groups": groups,
+                                    "requests_per_group": batch // groups,
+                                    "event_us": measure_repeated_fia(
+                                        lambda groups=groups: read_int8_groups(groups), **options
+                                    )["single_event_us"],
+                                }
+                            )
+                        case["batch_split"] = splits
                     if args.discriminant and batch == 16 and context == 2560:
                         case["repeated_fia"] = measure_repeated_fia(ri, **options)
                         case["lse_merge"] = measure_lse_merge(
@@ -702,7 +758,7 @@ def main():
                 {
                     "cliff_scan_marginal": [
                         marginal_bandwidth(previous, current)
-                        for previous, current in zip(timed_cases, timed_cases[1:], strict=True)
+                        for previous, current in pairwise(timed_cases)
                     ]
                 }
             ),

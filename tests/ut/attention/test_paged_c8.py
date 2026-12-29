@@ -464,7 +464,11 @@ def test_marginal_bandwidth_marks_flat_time_as_floor():
     assert flat["floor_limited"] is True
     grown = probe["marginal_bandwidth"](case(2560, 200.0), case(3072, 280.0))
     assert grown["floor_limited"] is False
+    assert grown["invalid"] is False
     assert grown["int8_gbps"] is not None
+    reversed_time = probe["marginal_bandwidth"](case(2048, 220.0), case(2560, 140.0))
+    assert reversed_time["invalid"] is True
+    assert reversed_time["int8_gbps"] is None
 
 
 def test_discriminant_dry_run_prints_the_three_threshold_cases(monkeypatch, capsys):
@@ -474,3 +478,19 @@ def test_discriminant_dry_run_prints_the_three_threshold_cases(monkeypatch, caps
     cases = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
     assert [(case["batch_size"], case["context"]) for case in cases] == [(32, 2048), (8, 4096), (16, 2560)]
     assert all(case["read_only"] and case["int8_kv_layout"] == "ND" for case in cases)
+
+
+def test_cliff_scan_summary_pairs_six_points():
+    probe = _load_probe()
+    cases = [{"context": context} for context in (1024, 1536, 2048, 2560, 3072, 4096)]
+    assert len(list(probe["pairwise"](cases))) == 5
+
+
+def test_batch_split_dry_run_uses_c16_16384(monkeypatch, capsys):
+    probe = _load_probe()
+    monkeypatch.setattr(sys, "argv", [PROBE_PATH, "--dry-run", "--batch-split"])
+    probe["main"]()
+    case = json.loads(capsys.readouterr().out)
+    assert case["batch_size"] == 16
+    assert case["context"] == 16384
+    assert case["read_only"] and case["int8_kv_layout"] == "ND"
