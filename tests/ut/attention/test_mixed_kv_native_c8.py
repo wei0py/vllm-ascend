@@ -46,6 +46,12 @@ def _dense_gqa(query, key, value):
 
 def test_native_c8_prefill_and_decode_pages(monkeypatch):
     monkeypatch.setattr(mixed_kv, "_attention", lambda impl, query, *args, **kwargs: query.clone())
+    monkeypatch.setattr(mixed_kv, "_write_bf16_prefill_cache", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        mixed_kv,
+        "_paged_bf16_attention",
+        lambda impl, query, *args, **kwargs: query.clone(),
+    )
 
     def fake_fia(query=None, key=None, value=None, **kwargs):
         assert key.dtype == torch.int8 and value.dtype == torch.int8
@@ -68,6 +74,13 @@ def test_native_c8_prefill_and_decode_pages(monkeypatch):
             outputs.append(_dense_gqa(query[row, :, 0], k, v))
         return torch.stack(outputs).unsqueeze(2), None
 
+    def fake_fia_out(*args, **kwargs):
+        out = kwargs.pop("out")
+        result, lse = fake_fia(**kwargs)
+        out[0].copy_(result)
+        return out[0], out[1]
+
+    fake_fia.out = fake_fia_out
     monkeypatch.setattr(torch_npu, "npu_fused_infer_attention_score", fake_fia)
 
     torch.manual_seed(1)
