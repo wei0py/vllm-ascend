@@ -195,10 +195,14 @@ def allocate_case(args, lengths, npu):
         dense.append(dense_reference(query[row], restored_k[start:end], restored_v[start:end]))
     dense_out = torch.stack(dense)
     cpu_ref = int4_paged_decode_attention(query, int4_pages[0], int4_pages[1], layout.table, torch.tensor(lengths))
-    torch.testing.assert_close(cpu_ref.float(), dense_out.float(), rtol=1e-4, atol=1e-4)
+    # Both CPU paths restore INT4 to BF16, then accumulate in FP32 and cast back.
+    # Long contexts differ by about one BF16 ulp, so the oracle check uses the
+    # same BF16 attention tolerance as the NPU paths.
+    torch.testing.assert_close(cpu_ref.float(), dense_out.float(), rtol=0.02, atol=0.02)
     torch.testing.assert_close(gather_out.float(), dense_out.float(), rtol=0.04, atol=0.02)
     torch.testing.assert_close(fused_out.float(), cpu_ref.float(), rtol=0.04, atol=0.02)
     accuracy = {
+        "max_abs_cpu_ref_vs_dense_int4": (cpu_ref.float() - dense_out.float()).abs().max().item(),
         "max_abs_gather_vs_dense_int4": (gather_out.float() - dense_out.float()).abs().max().item(),
         "max_abs_fused_vs_cpu_ref": (fused_out.float() - cpu_ref.float()).abs().max().item(),
         "relative_l2_fused_vs_bf16": (fused_out.float() - bf16_out.float()).norm().item()

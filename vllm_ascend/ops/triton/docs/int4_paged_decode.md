@@ -53,7 +53,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/triton/test_int4_paged_d
 python benchmarks/paged_int4_decode.py --dry-run
 ```
 
-The standalone 910B probe compares native BF16 FIA, the current INT4 gather-plus-FIA path, and this fused operator:
+The standalone 910B probe compares native BF16 FIA, the current INT4 gather-plus-FIA path, and this fused operator. The two CPU oracles are checked with BF16 attention tolerance `rtol=0.02, atol=0.02`, because long contexts can differ by about one BF16 ulp after the final cast:
 
 ```bash
 python benchmarks/paged_int4_decode.py --check-only
