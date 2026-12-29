@@ -576,11 +576,18 @@ def _verify_fused_write(key, value, caches, plan):
                 payload[pages, offsets], codes, scale_page[pages, offsets], scales, batch.precision
             )
             if not stats["within_tolerance"]:
+                actual = _unpacked_codes(payload[pages, offsets], batch.precision)
+                expected = _unpacked_codes(codes, batch.precision)
+                mismatch = actual != expected
+                first = int(mismatch.reshape(-1).nonzero()[0].item()) if bool(mismatch.any()) else -1
+                scaled = data.float() / scales.float().clamp_min(torch.finfo(torch.float32).tiny)
+                tie = (scaled - scaled.round()).abs()
                 failures.append(
                     f"{name} {batch.precision}, max_code_delta={stats['max_code_delta']}, "
                     f"code_mismatch={stats['code_mismatch']}, "
                     f"code_mismatch_ratio={stats['code_mismatch_ratio']:.6f}, "
-                    f"scale_mismatch={stats['scale_mismatch']}"
+                    f"scale_mismatch={stats['scale_mismatch']}, first_mismatch={first}, "
+                    f"max_tie_distance={float(tie.max().item()) if tie.numel() else 0.0:.6f}"
                 )
     if failures:
         raise RuntimeError("Fused MixKV write differs from the reference before FIA (" + "; ".join(failures) + ").")

@@ -571,6 +571,9 @@ def main(argv=None):
         import torch_npu
 
         torch.npu.set_device(args.device)
+        from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+        init_device_properties_triton()
         npu = torch_npu
     for case in iter_cases(args):
         if args.dry_run:
