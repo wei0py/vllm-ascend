@@ -53,6 +53,7 @@ def probe(args):
                 "packed_int4": args.packed_int4,
                 "optimize_decode": args.optimize_decode,
                 "fuse_decode_kv": args.fuse_decode_kv,
+                "fuse_decode_kv_write": args.fuse_decode_kv_write,
                 "verify_fused_decode_kv": args.fuse_decode_kv,
                 "paged_qdq": args.paged_qdq,
                 "downshift_watermark": 0.0,
@@ -145,6 +146,7 @@ def verify(
     block_size=128,
     optimize_decode=False,
     fuse_decode_kv=False,
+    fuse_decode_kv_write=False,
     paged_qdq=False,
 ):
     """Check observed formats, conversion and bounded storage for each decode step."""
@@ -227,6 +229,8 @@ def verify(
                     if fuse_decode_kv and not planned_conversion:
                         if record.get("fused_kv_layers") != expected:
                             raise SystemExit(f"Expected fused KV preparation in every layer of forward {forward_id}")
+                        if fuse_decode_kv_write and record.get("fused_kv_write_layers") != expected:
+                            raise SystemExit(f"Expected fused cache writes in every layer of forward {forward_id}")
                         if record.get("verified_fused_kv_layers") != expected:
                             raise SystemExit(
                                 f"Missing bitwise K/V validation in forward {forward_id}. "
@@ -278,6 +282,7 @@ def main():
     parser.add_argument(
         "--fuse-decode-kv", action="store_true", help="Verify fused KV preparation for fixed-page mixed decode"
     )
+    parser.add_argument("--fuse-decode-kv-write", action="store_true", help="Verify fused current KV cache writes")
     parser.add_argument("--paged-qdq", action="store_true", help="Verify mixed QDQ writes with native BF16 paging")
     parser.add_argument(
         "--check-capacity", action="store_true", help="Require mixed decode beyond a 16-page BF16 budget"
@@ -292,6 +297,8 @@ def main():
         parser.error("--packed-int4 requires --packed")
     if args.fuse_decode_kv and (not args.optimize_decode or args.packed):
         parser.error("--fuse-decode-kv requires --optimize-decode and fixed pages")
+    if args.fuse_decode_kv_write and not args.fuse_decode_kv:
+        parser.error("--fuse-decode-kv-write requires --fuse-decode-kv")
     if args.paged_qdq and (args.packed or args.optimize_decode or args.fuse_decode_kv):
         parser.error("--paged-qdq requires fixed pages and the other decode options off")
     if args.capacity_block_size < 128 or args.capacity_block_size % 128:
@@ -316,6 +323,7 @@ def main():
             packed_int4=args.packed_int4,
             optimize_decode=args.optimize_decode,
             fuse_decode_kv=args.fuse_decode_kv,
+            fuse_decode_kv_write=args.fuse_decode_kv_write,
             paged_qdq=args.paged_qdq,
         )
         return
@@ -340,6 +348,7 @@ def main():
         block_size=args.capacity_block_size,
         optimize_decode=args.optimize_decode,
         fuse_decode_kv=args.fuse_decode_kv,
+        fuse_decode_kv_write=args.fuse_decode_kv_write,
         paged_qdq=args.paged_qdq,
     )
 

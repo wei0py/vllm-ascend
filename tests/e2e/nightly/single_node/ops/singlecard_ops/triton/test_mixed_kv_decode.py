@@ -25,8 +25,9 @@ from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv, 
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize("hnd", [False, True])
+@pytest.mark.parametrize("fuse_write", [False, True])
 @torch.inference_mode()
-def test_mixed_decode_cache_bytes_and_request_order(hnd):
+def test_mixed_decode_cache_bytes_and_request_order(hnd, fuse_write):
     # Qwen3.5-4B cache geometry. Exercise a partial tile, a page boundary,
     # non-monotonic page IDs, and different quantization in the same launch.
     block_size = 640
@@ -88,13 +89,17 @@ def test_mixed_decode_cache_bytes_and_request_order(hnd):
         expected_outputs.append(torch.cat([per_request[row] for row in plan.request_order]))
         expected_caches.append(cache.view(torch.uint8))
 
-    _write_fused_decode(*inputs.npu(), device_caches, plan)
+    device_inputs = tuple(inputs.npu().unbind(0))
+    if not fuse_write:
+        _write_fused_decode(*device_inputs, device_caches, plan)
     actual_outputs = gather_decode_kv(
         device_caches,
         tuple(_page_views(cache, "int8") for cache in device_caches),
         metadata.block_tables,
         plan.descriptors,
         sum(lengths),
+        current_kv=device_inputs if fuse_write else None,
+        slots=metadata.slot_mapping if fuse_write else None,
     )
     for actual, expected in zip(actual_outputs, expected_outputs, strict=True):
         assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))

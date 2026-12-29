@@ -670,6 +670,7 @@ class MixedKVCacheConfig:
     packed_int4: bool = False
     optimize_decode: bool = False
     fuse_decode_kv: bool = False
+    fuse_decode_kv_write: bool = False
     verify_fused_decode_kv: bool = False
     paged_qdq: bool = False
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
@@ -680,6 +681,8 @@ class MixedKVCacheConfig:
     def _validate_decode_paths(self):
         if self.fuse_decode_kv and (not self.enabled or not self.optimize_decode or self.packed_pages):
             raise ValueError("fuse_decode_kv requires enabled, optimize_decode and fixed KV pages.")
+        if self.fuse_decode_kv_write and not self.fuse_decode_kv:
+            raise ValueError("fuse_decode_kv_write requires fuse_decode_kv.")
         if self.verify_fused_decode_kv and not self.fuse_decode_kv:
             raise ValueError("verify_fused_decode_kv requires fuse_decode_kv.")
         if self.paged_qdq and (not self.enabled or self.packed_pages or self.optimize_decode or self.fuse_decode_kv):

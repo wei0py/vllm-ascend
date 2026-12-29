@@ -38,10 +38,10 @@ def test_fused_decode_plan_matches_reference_order_and_skips_conversion():
     assert [batch.pages.tolist() for batch in plan.writes] == [[1], [2], [5]]
     assert [batch.offsets.tolist() for batch in plan.writes] == [[2], [1], [0]]
     assert plan.descriptors.tolist() == [
-        [1, 0, 3, 0, 0],
-        [0, 0, 16, 3, 1],
-        [0, 16, 2, 19, 1],
-        [2, 0, 1, 21, 2],
+        [1, 0, 3, 0, 0, 2],
+        [0, 0, 16, 3, 1, -1],
+        [0, 16, 2, 19, 1, 1],
+        [2, 0, 1, 21, 2, 0],
     ]
     formats["low"] = ("int8", True)
     assert _make_fused_decode_plan(step, metadata, 16, 16) is None
@@ -145,12 +145,29 @@ def _reference_fia(*, query, key, value, actual_seq_lengths, actual_seq_lengths_
     return torch.cat(outputs).to(query.dtype), None
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
-def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(corrupt):
+@pytest.mark.parametrize(
+    ("fuse_write", "verify", "corrupt"),
+    [
+        (False, True, None),
+        (False, True, "gather"),
+        (True, True, None),
+        (True, True, "write"),
+        (True, True, "gather"),
+        (True, False, None),
+    ],
+)
+def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(fuse_write, verify, corrupt):
     ids = ("int4", "bf16", "int8")
     params = {fmt: (fmt, False) for fmt in ids}
     step = MixedKVStep(
-        ids, params, ids, executed_formats={}, optimize_decode=True, fuse_decode_kv=True, verify_fused_decode_kv=True
+        ids,
+        params,
+        ids,
+        executed_formats={},
+        optimize_decode=True,
+        fuse_decode_kv=True,
+        fuse_decode_kv_write=fuse_write,
+        verify_fused_decode_kv=verify,
     )
     metadata = SimpleNamespace(
         causal=True,
@@ -167,11 +184,26 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(corrupt):
     baseline_caches = tuple(cache.clone() for cache in caches)
     impl = SimpleNamespace(use_bnsd_kv_cache=False, num_heads=1, num_kv_heads=1, scale=8**-0.5)
 
-    def gather(caches, _views, table, descriptors, _total):
+    def gather(caches, _views, table, descriptors, _total, *, current_kv, slots):
+        assert (current_kv is not None) == fuse_write
+        tiles = descriptors.tolist()
+        if fuse_write:
+            for request, _, _, _, code, current in tiles:
+                if current < 0:
+                    continue
+                slot = slots[request : request + 1]
+                for cache, data in zip(caches, current_kv, strict=True):
+                    if code:
+                        write_quantized(cache, slot // 16, slot % 16, data[request : request + 1], ids[request])
+                    else:
+                        cache[slot // 16, slot % 16] = data[request : request + 1]
+            if corrupt == "write":
+                payload, _ = mixed_kv._page_views(caches[1], "int4")
+                payload[3, 2, 0, 0].bitwise_xor_(1)
         outputs = []
         for cache in caches:
             parts = []
-            for request, start, length, _dest, code in descriptors.tolist():
+            for request, start, length, _dest, code, _current in tiles:
                 pos = torch.arange(start, start + length)
                 pages, offsets = table[request, pos // 16].long(), pos % 16
                 part = (
@@ -181,7 +213,7 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(corrupt):
                 )
                 parts.append(part)
             outputs.append(torch.cat(parts))
-        if corrupt:
+        if corrupt == "gather":
             outputs[1][0].fill_(123)
         return outputs
 
@@ -205,7 +237,8 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(corrupt):
         ) as attention,
     ):
         if corrupt:
-            with pytest.raises(RuntimeError, match="Fused MixKV V differs from the reference before FIA"):
+            error = "V write differs" if corrupt == "write" else "V differs"
+            with pytest.raises(RuntimeError, match=f"Fused MixKV {error} from the reference before FIA"):
                 forward_mixed_kv(impl, step, query, key, value, caches, metadata, torch.empty_like(query))
             attention.assert_not_called()
             assert step.verified_fused_kv_layers == 0
@@ -215,7 +248,9 @@ def test_fused_decode_matches_reference_and_rejects_bad_kv_before_fia(corrupt):
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert build_plan.call_count == 1
     assert step.executed_formats == dict.fromkeys(ids, 2)
-    assert step.fia_calls == step.fused_kv_layers == step.verified_fused_kv_layers == step.attention_layers == 2
+    assert step.fia_calls == step.fused_kv_layers == step.attention_layers == 2
+    assert step.verified_fused_kv_layers == (2 if verify else 0)
+    assert step.fused_kv_write_layers == (2 if fuse_write else 0)
     assert not step.plans
     for actual, expected_cache in zip(caches, baseline_caches, strict=True):
         assert torch.equal(actual.view(torch.int16), expected_cache.view(torch.int16))

@@ -5,7 +5,7 @@
 
 from vllm.triton_utils import tl, triton
 
-DESCRIPTOR_WIDTH = 5
+DESCRIPTOR_WIDTH = 6
 READ_TILE = 16
 
 
@@ -84,6 +84,25 @@ def _restore_rows(cache_ptr, bytes_ptr, scale_ptr, rows, valid, precision, HEAD_
     return result
 
 
+@triton.jit
+def _append_current(cache_ptr, bytes_ptr, scale_ptr, row, values, precision, HEAD_SIZE: tl.constexpr):
+    cols = tl.arange(0, HEAD_SIZE)
+    if precision == 0:
+        tl.store(cache_ptr + row + cols, values)
+    else:
+        quantized, scale = _quantize_row(values, precision)
+        codes = quantized.to(tl.int32)
+        payload = bytes_ptr + row * 2
+        if precision == 1:
+            tl.store(payload + cols, codes.to(tl.int8))
+        else:
+            low, high = tl.split(codes.reshape(HEAD_SIZE // 2, 2))
+            tl.store(payload + tl.arange(0, HEAD_SIZE // 2), ((low & 15) | (high << 4)).to(tl.int8))
+        tl.store(scale_ptr + row // 2, scale)
+        values = (codes.to(tl.float32) * scale).to(tl.bfloat16)
+    return values
+
+
 @triton.jit(do_not_specialize=["num_tasks"])
 def _gather_mixed_kv(
     key_cache_ptr,
@@ -96,6 +115,9 @@ def _gather_mixed_kv(
     descriptors_ptr,
     keys_out_ptr,
     values_out_ptr,
+    key_ptr,
+    value_ptr,
+    slots_ptr,
     num_tasks,
     HEADS: tl.constexpr,
     HEAD_SIZE: tl.constexpr,
@@ -106,6 +128,9 @@ def _gather_mixed_kv(
     CACHE_HEAD_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
     DESC_WIDTH: tl.constexpr,
+    WRITE_CURRENT: tl.constexpr,
+    INPUT_TOKEN_STRIDE: tl.constexpr,
+    INPUT_HEAD_STRIDE: tl.constexpr,
 ):
     token = tl.arange(0, TILE)
     cols = tl.arange(0, HEAD_SIZE)
@@ -118,6 +143,9 @@ def _gather_mixed_kv(
         valid = token < tl.load(descriptor + 2)
         out_start = tl.load(descriptor + 3).to(tl.int64)
         precision = tl.load(descriptor + 4)
+        if WRITE_CURRENT:
+            current = tl.load(descriptor + 5)
+            valid = valid & (token != current)
         # READ_TILE divides the cache page, so the tile needs one block ID.
         page = tl.load(table_ptr + request * TABLE_STRIDE + start // BLOCK_SIZE).to(tl.int64)
         row = page * CACHE_PAGE_STRIDE + (start % BLOCK_SIZE + token) * CACHE_TOKEN_STRIDE
@@ -127,10 +155,42 @@ def _gather_mixed_kv(
         tl.store(keys_out_ptr + dest, keys, valid[:, None])
         values = _restore_rows(value_cache_ptr, value_bytes_ptr, value_scale_ptr, row, valid, precision, HEAD_SIZE)
         tl.store(values_out_ptr + dest, values, valid[:, None])
+        if WRITE_CURRENT:
+            if current >= 0:
+                # Each request/head has exactly one writer. Exclude this row
+                # from the history read and forward its result from registers.
+                slot = tl.load(slots_ptr + request).to(tl.int64)
+                current_row = (
+                    slot // BLOCK_SIZE * CACHE_PAGE_STRIDE
+                    + slot % BLOCK_SIZE * CACHE_TOKEN_STRIDE
+                    + head * CACHE_HEAD_STRIDE
+                )
+                src = request * INPUT_TOKEN_STRIDE + head * INPUT_HEAD_STRIDE + cols
+                current_dest = ((out_start + current) * HEADS + head) * HEAD_SIZE + cols
+                new_key = _append_current(
+                    key_cache_ptr,
+                    key_bytes_ptr,
+                    key_scale_ptr,
+                    current_row,
+                    tl.load(key_ptr + src),
+                    precision,
+                    HEAD_SIZE,
+                )
+                tl.store(keys_out_ptr + current_dest, new_key)
+                new_value = _append_current(
+                    value_cache_ptr,
+                    value_bytes_ptr,
+                    value_scale_ptr,
+                    current_row,
+                    tl.load(value_ptr + src),
+                    precision,
+                    HEAD_SIZE,
+                )
+                tl.store(values_out_ptr + current_dest, new_value)
 
 
-def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens):
-    """Read fixed pages into BF16 TND without changing resident cache bytes."""
+def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens, *, current_kv=None, slots=None):
+    """Gather fixed pages into BF16 TND, optionally appending the current K/V rows."""
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
     key_cache, value_cache = caches
@@ -138,6 +198,9 @@ def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens):
     output_shape = (kv_tokens, heads, head_size)
     keys = key_cache.new_empty(output_shape)
     values = value_cache.new_empty(output_shape)
+    write_current = current_kv is not None
+    key, value = current_kv if write_current else (None, None)
+    input_strides = key.stride()[:2] if key is not None else (0, 0)
     tasks = descriptors.shape[0] * heads
     _gather_mixed_kv[(min(get_vectorcore_num(), tasks),)](
         key_cache,
@@ -148,6 +211,9 @@ def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens):
         descriptors,
         keys,
         values,
+        key,
+        value,
+        slots,
         tasks,
         heads,
         head_size,
@@ -156,5 +222,7 @@ def gather_decode_kv(caches, quantized_views, table, descriptors, kv_tokens):
         *key_cache.stride()[:3],
         READ_TILE,
         DESCRIPTOR_WIDTH,
+        write_current,
+        *input_strides,
     )
     return keys, values
