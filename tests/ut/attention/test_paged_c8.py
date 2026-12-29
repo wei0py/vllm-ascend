@@ -150,7 +150,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
             with pytest.raises(RuntimeError, match="Native C8 probe failed") as error:
                 probe["main"]()
             assert isinstance(error.value.__cause__, AssertionError)
-            assert observed == ["int8", "bf16", "bf16"]
+            assert observed == ["int8", "bf16", "bf16", "int8"]
             return
         probe["main"]()
         case = json.loads(capsys.readouterr().out)
@@ -159,7 +159,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
         assert case["accuracy"]["worst_request_relative_l2_vs_bf16_with_same_quantized_values"] == 0
         assert case["memory"]["bf16_page_bytes"] == 2 * case["memory"]["int8_page_bytes"]
         assert "attention_only" not in case and "decode_step" not in case
-        assert observed == ["int8", "bf16", "bf16", "bf16"]
+        assert observed == ["int8", "bf16", "bf16", "int8", "bf16"]
         return
 
     if corrupt:
@@ -169,7 +169,7 @@ def test_paged_c8_probe_uses_real_int8_pages_and_validates_output(monkeypatch, c
         return
     read_bf16, read_int8, step_bf16, step_int8, accuracy, memory, *_ = probe["allocate_case"](args, lengths, npu)
 
-    assert observed == (["int8", "bf16", "bf16", "bf16"] if use_nd else ["int8", "bf16", "bf16"])
+    assert observed == (["int8", "bf16", "bf16", "int8", "bf16"] if use_nd else ["int8", "bf16", "bf16"])
     assert accuracy["max_abs_vs_bf16_with_same_quantized_values"] == 0
     assert memory["bf16_page_bytes"] == 2 * memory["int8_page_bytes"]
     assert memory["int8_read_scale_bytes"] == 512

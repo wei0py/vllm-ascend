@@ -146,8 +146,10 @@ def bandwidth_report(timing, lengths, kv_heads, head_size):
     int8_bytes = kv_read_bytes(lengths, kv_heads, head_size, 1)
     bf16_gbps = bf16_bytes / (timing["bf16"]["event_us"] * 1e-6) / 1e9
     int8_gbps = int8_bytes / (timing["int8"]["event_us"] * 1e-6) / 1e9
-    floor = timing["bf16"]["event_us"] < 150
+    # 910B4 HBM is about 800 GB/s. Below 10% of that peak is a launch floor, not a bandwidth result.
+    floor = bf16_gbps < 80
     return {
+        "path": "direct",
         "bf16_bytes": bf16_bytes,
         "int8_bytes": int8_bytes,
         "bf16_gbps": bf16_gbps,
@@ -156,6 +158,43 @@ def bandwidth_report(timing, lengths, kv_heads, head_size):
         "floor_limited": floor,
         "bandwidth_bound": (not floor) and bf16_gbps >= 400,
     }
+
+
+def check_history_sentinel(read_int8, key_pages, value_pages, block_table):
+    """The earliest page must affect the decode output. Otherwise the read skipped history."""
+    baseline = read_int8().detach().clone()
+    page = int(block_table[0, 0].item())
+    saved_key = key_pages[page].clone()
+    saved_value = value_pages[page].clone()
+    key_pages[page].fill_(127)
+    value_pages[page].fill_(-128)
+    changed = read_int8().detach().clone()
+    key_pages[page].copy_(saved_key)
+    value_pages[page].copy_(saved_value)
+    restored = read_int8().detach().clone()
+    delta = (changed.float() - baseline.float()).abs().max().item()
+    if delta <= 1e-4:
+        raise RuntimeError(f"INT8 sentinel page did not change the decode output: max_abs {delta}")
+    torch.testing.assert_close(restored.float(), baseline.float(), rtol=0.04, atol=0.02)
+    return {"page": page, "max_abs_delta": delta}
+
+
+def profile_fia_kernels(fn):
+    """Best-effort kernel names from one FIA call. Missing profiler support is reported, not fatal."""
+    try:
+        import torch_npu
+
+        with torch_npu.profiler.profile() as prof:
+            fn()
+            torch.npu.synchronize()
+        names = []
+        for event in prof.events():
+            name = getattr(event, "name", None) or getattr(event, "key", None)
+            if name and ("Attention" in name or "FIA" in name or "FusedInfer" in name):
+                names.append(str(name))
+        return {"kernels": sorted(set(names)), "tiling_key": None}
+    except Exception as error:
+        return {"kernels": [], "tiling_key": None, "profiler_error": str(error)}
 
 
 def allocate_case(args, lengths, npu):
@@ -335,6 +374,7 @@ def allocate_case(args, lengths, npu):
     control = read_bf16().cpu()
     if use_nd:
         torch.testing.assert_close(read_bf16_bnsd().cpu().float(), control.float(), rtol=0.04, atol=0.02)
+        torch.testing.assert_close(read_int8_timed().cpu().float(), native.float(), rtol=0.04, atol=0.02)
     difference = native.float() - control.float()
     torch.testing.assert_close(native.float(), control.float(), rtol=0.04, atol=0.02)
     max_relative_l2 = (
@@ -367,6 +407,9 @@ def allocate_case(args, lengths, npu):
     write_step = None if use_nd and read_only else quant_write_int8
     timed_reads = (read_bf16_bnsd_timed, read_int8_timed) if use_nd else (read_bf16, read_int8)
     workspaces = {"bf16_bnsd": bf16_workspace, "int8_nd": int8_workspace}
+    sentinel = None
+    if use_nd and query.device.type == "npu":
+        sentinel = check_history_sentinel(read_int8, c8_pages[0], c8_pages[1], block_table)
     return (
         read_bf16,
         read_int8,
@@ -378,6 +421,7 @@ def allocate_case(args, lengths, npu):
         write_step,
         timed_reads,
         workspaces,
+        sentinel,
     )
 
 
@@ -414,7 +458,18 @@ def parse_args():
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--seed", type=int, default=47)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--cliff-scan",
+        action="store_true",
+        help="Sweep c16 contexts 1024..4096 on the direct ND path to locate the bandwidth cliff.",
+    )
+    parser.add_argument("--profile-fia", action="store_true", help="Record FIA kernel names for each timed case.")
     args = parser.parse_args()
+    if args.cliff_scan:
+        args.batch_sizes = [16]
+        args.contexts = [1024, 1536, 2048, 2560, 3072, 4096]
+        args.read_only = True
+        args.int8_kv_layout = "ND"
     dims = [*args.batch_sizes, *args.contexts, args.block_size, args.heads, args.kv_heads, args.head_size]
     if min(dims) <= 0 or args.heads % args.kv_heads:
         parser.error("Use positive shapes and a whole GQA ratio.")
@@ -463,22 +518,26 @@ def main():
             case["fia_accepts_640_physical_pages"] = False
         if not args.dry_run:
             try:
+                allocated = allocate_case(args, lengths, torch_npu)
                 rb, ri, wb, wi, case["accuracy"], case["memory"], write_bf16_current, quant_write, timed, workspaces = (
-                    allocate_case(args, lengths, torch_npu)
+                    allocated[:10]
                 )
                 case["fia_workspace_bytes"] = workspaces
+                case["history_sentinel"] = allocated[10]
                 if not args.check_only:
                     options = dict(warmup=args.warmup, iterations=args.iterations, rounds=args.rounds)
                     case["attention_only"] = measure_pair(rb, ri, **options)
+                    case["bandwidth"] = bandwidth_report(
+                        case["attention_only"], lengths, args.kv_heads, args.head_size
+                    )
                     if args.int8_kv_layout == "ND":
                         case["attention_only_bnsd"] = measure_pair(timed[0], timed[1], **options)
-                        case["bandwidth"] = bandwidth_report(
+                        case["bandwidth_bnsd"] = bandwidth_report(
                             case["attention_only_bnsd"], lengths, args.kv_heads, args.head_size
                         )
-                    else:
-                        case["bandwidth"] = bandwidth_report(
-                            case["attention_only"], lengths, args.kv_heads, args.head_size
-                        )
+                        case["bandwidth_bnsd"]["path"] = "workspace_bnsd"
+                    if args.profile_fia:
+                        case["fia_profile"] = profile_fia_kernels(ri)
                     if args.int8_kv_layout == "ND" and quant_write is not None:
                         case["quant_write"] = measure_pair(write_bf16_current, quant_write, **options)
                     if wi is not None:
