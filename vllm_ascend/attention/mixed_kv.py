@@ -581,13 +581,16 @@ def _verify_fused_write(key, value, caches, plan):
                 mismatch = actual != expected
                 first = int(mismatch.reshape(-1).nonzero()[0].item()) if bool(mismatch.any()) else -1
                 scaled = data.float() / scales.float().clamp_min(torch.finfo(torch.float32).tiny)
-                tie = (scaled - scaled.round()).abs()
+                # Measure distance to the nearest half-integer only at code mismatches.
+                # A matching code elsewhere in the batch may also be a perfect tie.
+                distance = (0.5 - (scaled - scaled.round()).abs()).abs()
+                max_distance = torch.where(mismatch, distance, 0.0).max().item() if first >= 0 else None
                 failures.append(
                     f"{name} {batch.precision}, max_code_delta={stats['max_code_delta']}, "
                     f"code_mismatch={stats['code_mismatch']}, "
                     f"code_mismatch_ratio={stats['code_mismatch_ratio']:.6f}, "
                     f"scale_mismatch={stats['scale_mismatch']}, first_mismatch={first}, "
-                    f"max_tie_distance={float(tie.max().item()) if tie.numel() else 0.0:.6f}"
+                    f"max_mismatch_distance_to_half={max_distance}, max_scale_delta={stats['max_scale_delta']}"
                 )
     if failures:
         raise RuntimeError("Fused MixKV write differs from the reference before FIA (" + "; ".join(failures) + ").")

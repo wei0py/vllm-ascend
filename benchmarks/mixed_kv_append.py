@@ -288,7 +288,9 @@ def assert_cache_bytes(actual, expected, pages, offsets, formats, label) -> dict
                         f"scale_mismatch={stats['scale_mismatch']})."
                     )
             restored[page, offset] = reference[page, offset]
-        if not torch.equal(restored, reference):
+        # Packed codes and FP32 scales can encode BF16 NaNs or signed zeros.
+        # Compare storage bits even when two identical NaNs compare unequal.
+        if not torch.equal(restored.view(torch.int16), reference.view(torch.int16)):
             raise RuntimeError(f"{label} history or unused cache bytes differ from the reference MixKV store.")
     return {"writes": reports, "within_tolerance": True}
 
