@@ -18,10 +18,11 @@ def decode_read_tile(block_size: int) -> int:
 @triton.jit
 def _quantize_row(values, precision):
     limit = tl.where(precision == 1, 127.0, 7.0)
-    inv_limit = tl.where(precision == 1, 1.0 / 127.0, 1.0 / 7.0)
     data = values.to(tl.float32)
-    # 910B PyTorch amax/qmax matched amax * (1/qmax), not a Triton divide by qmax.
-    scale = tl.maximum(tl.max(tl.abs(data), 0) * inv_limit, 1.1754943508222875e-38)
+    amax = tl.max(tl.abs(data), 0)
+    # INT8 matched amax * (1/127). INT4 still mismatched the PyTorch reference, which divides by 7.
+    scale = tl.where(precision == 1, amax * (1.0 / 127.0), amax / 7.0)
+    scale = tl.maximum(scale, 1.1754943508222875e-38)
     quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(data, scale))
     return tl.minimum(tl.maximum(quantized, -limit), limit), scale
 
