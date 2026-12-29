@@ -13,8 +13,8 @@ Flags:
                           640-token physical pages.
 
 ND attention-only timing may use host-prefilled pages. Decode-step timing
-quantizes the current token with the static per-channel scales and writes it
-with a device ``index_copy_`` probe. That scatter is not the final CANN kernel.
+quantizes the current token with the static per-channel scales and scatters it
+in one Triton launch. CPU fallback still uses ``index_copy_``.
 If 910B FIA still rejects the 16/4/256 INT8 ND shape, keep the engine on the
 existing gather/QDQ path rather than wiring a 640-page FIA call.
 """
@@ -137,7 +137,7 @@ def measure_pair(bf16, int8, *, warmup, iterations, rounds):
 def allocate_case(args, lengths, npu):
     """Prepare the chosen page layout and validate FIA against same-value controls."""
     # ND pages stay host-prefilled for attention-only A/B. Decode-step writes the
-    # current token on device with the probe index_copy_ scatter.
+    # current token with the fused quantize-and-scatter path.
     layout = build_page_layout(lengths, args.block_size, getattr(args, "map_logical_block_size", None))
     generator = torch.Generator().manual_seed(args.seed)
     head_shape = (args.kv_heads, args.head_size)
@@ -232,12 +232,16 @@ def allocate_case(args, lengths, npu):
 
     def quant_write_int8():
         # Fused static-scale quant plus the current-token page write.
+        if use_nd:
+            from vllm_ascend.ops.triton.c8_nd_write import quantize_write_c8_nd_pages
+
+            quantize_write_c8_nd_pages(
+                k_current, v_current, *c8_pages, current_slots, k_inv, v_inv, k_offset, v_offset
+            )
+            return
         current_k_codes = quantize_c8_rows(k_current, k_inv, k_offset)
         current_v_codes = quantize_c8_rows(v_current, v_inv, v_offset)
-        if use_nd:
-            write_c8_nd_pages(current_k_codes, current_v_codes, *c8_pages, current_slots)
-        else:
-            write_c8_pages(current_k_codes, current_v_codes, *c8_pages, current_slots)
+        write_c8_pages(current_k_codes, current_v_codes, *c8_pages, current_slots)
 
     def step_int8():
         quant_write_int8()

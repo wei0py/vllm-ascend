@@ -36,9 +36,8 @@ def write_c8_pages(key, value, key_pages, value_pages, slots):
 def write_c8_nd_pages(key, value, key_pages, value_pages, slots):
     """Scatter INT8 ND rows into ``[pages, block, kv_heads * head]`` pages.
 
-    Probe-only device ``index_copy_``. This is not the final CANN kernel.
-    ``npu_scatter_pa_kv_cache`` NZ mode expects 5D pages, and Norm mode is the
-    BF16 ND path; INT8 ND scatter through that op is unverified on 910B.
+    Reference scatter used by CPU checks. The timed ND probe uses
+    ``quantize_write_c8_nd_pages``, which fuses static-scale quantize and scatter.
     """
     key_rows = key.reshape(key.shape[0], -1).to(dtype=torch.int8)
     value_rows = value.reshape(value.shape[0], -1).to(dtype=torch.int8)

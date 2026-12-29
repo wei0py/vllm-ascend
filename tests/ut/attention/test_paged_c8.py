@@ -223,6 +223,25 @@ def test_nd_probe_times_attention_and_device_write_without_check_only(monkeypatc
     write_c8_nd_pages(codes, codes, pages, pages.clone(), layout.slots)
     restored = pages.flatten(0, 1).index_select(0, layout.slots)
     torch.testing.assert_close(restored, codes.flatten(1), rtol=0, atol=0)
+
+    from vllm_ascend.attention.paged_c8 import quantize_c8_rows
+    from vllm_ascend.ops.triton.c8_nd_write import quantize_write_c8_nd_pages
+
+    current = torch.randn(2, args.kv_heads, args.head_size, dtype=torch.bfloat16)
+    inv = torch.full((1, args.kv_heads, args.head_size), 8.0, dtype=torch.bfloat16)
+    offset = torch.zeros_like(inv)
+    fused_pages = torch.zeros_like(pages)
+    reference_pages = torch.zeros_like(pages)
+    slots = layout.slots[:2]
+    quantize_write_c8_nd_pages(current, current, fused_pages, fused_pages.clone(), slots, inv, inv, offset, offset)
+    write_c8_nd_pages(
+        quantize_c8_rows(current, inv, offset),
+        quantize_c8_rows(current, inv, offset),
+        reference_pages,
+        reference_pages.clone(),
+        slots,
+    )
+    torch.testing.assert_close(fused_pages, reference_pages, rtol=0, atol=0)
     writes.append(True)
     torch.testing.assert_close(read_int8(), step_int8(), rtol=0, atol=0)
     torch.testing.assert_close(read_bf16(), step_bf16(), rtol=0, atol=0)
