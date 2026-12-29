@@ -103,12 +103,15 @@ def measure_paths(paths, *, warmup, iterations, rounds):
 
 
 def _gather_int4_history(cache, table, lengths, block_size):
+    positions = [torch.arange(length, device=table.device) for length in lengths]
+    pages = torch.cat([table[row, pos // block_size].long() for row, pos in enumerate(positions)])
+    offsets = torch.cat([pos % block_size for pos in positions])
+    restored = read_int4_pages(cache, pages, offsets)
     parts = []
-    for row, length in enumerate(lengths):
-        positions = torch.arange(length, device=table.device)
-        pages = table[row, positions // block_size].long()
-        offsets = positions % block_size
-        parts.append(read_int4_pages(cache, pages, offsets))
+    start = 0
+    for length in lengths:
+        parts.append(restored[start : start + length])
+        start += length
     return torch.cat(parts)
 
 

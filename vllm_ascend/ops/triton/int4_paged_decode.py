@@ -163,6 +163,8 @@ def _validate_launch_inputs(query, key_cache, value_cache, block_table, seq_lens
         raise ValueError("Fused INT4 decode requires a page size divisible by 16.")
     if q_heads % kv_heads:
         raise ValueError("Query heads must be a multiple of KV heads.")
+    if q_heads // kv_heads > 16:
+        raise ValueError("Fused INT4 decode supports a GQA group of at most 16.")
     if value_cache.shape != key_cache.shape:
         raise ValueError("Key and value caches must share one page layout.")
     if query.stride(-1) != 1 or key_cache.stride(-1) != 1 or value_cache.stride(-1) != 1:
@@ -221,10 +223,12 @@ if HAS_TRITON:
         TILE: tl.constexpr,
         GROUP: tl.constexpr,
     ):
-        """Unpack each INT4 KV tile once and reuse it across the GQA group."""
+        """Unpack each INT4 KV tile once and score the GQA group with tl.dot."""
         cols = tl.arange(0, HEAD_SIZE)
         token = tl.arange(0, TILE)
-        group = tl.arange(0, GROUP)
+        # Cube tl.dot needs a 16-row query tile. Qwen3.5 GQA uses 4 rows.
+        group = tl.arange(0, 16)
+        live = group < GROUP
         tasks = batch * KV_HEADS
         for task in range(tl.program_id(0), tasks, tl.num_programs(0)):
             req = task // KV_HEADS
@@ -234,12 +238,13 @@ if HAS_TRITON:
                 query_ptr
                 + req * QUERY_BATCH_STRIDE
                 + (kv_head * GROUP + group)[:, None] * QUERY_HEAD_STRIDE
-                + cols[None, :]
-            ).to(tl.float32)
-            query = query * softmax_scale
-            max_score = tl.full((GROUP,), -float("inf"), dtype=tl.float32)
-            denom = tl.zeros((GROUP,), dtype=tl.float32)
-            acc = tl.zeros((GROUP, HEAD_SIZE), dtype=tl.float32)
+                + cols[None, :],
+                mask=live[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            max_score = tl.full((16,), -float("inf"), dtype=tl.float32)
+            denom = tl.zeros((16,), dtype=tl.float32)
+            acc = tl.zeros((16, HEAD_SIZE), dtype=tl.float32)
             for start in range(0, seq_len, TILE):
                 positions = start + token
                 valid = positions < seq_len
@@ -250,16 +255,16 @@ if HAS_TRITON:
                 ).to(tl.int64)
                 rows = page * CACHE_PAGE_STRIDE + (positions % BLOCK_SIZE) * CACHE_TOKEN_STRIDE
                 rows += kv_head * CACHE_HEAD_STRIDE
-                keys = _restore_int4_tile(key_bytes_ptr, key_scale_ptr, rows, valid, HEAD_SIZE)
-                scores = tl.sum(keys[None, :, :] * query[:, None, :], axis=2)
-                scores = tl.where(valid[None, :], scores, -float("inf"))
+                keys = _restore_int4_tile(key_bytes_ptr, key_scale_ptr, rows, valid, HEAD_SIZE).to(tl.bfloat16)
+                scores = tl.dot(query, tl.trans(keys), out_dtype=tl.float32) * softmax_scale
+                scores = tl.where(valid[None, :] & live[:, None], scores, -float("inf"))
                 tile_max = tl.max(scores, axis=1)
                 new_max = tl.maximum(max_score, tile_max)
                 alpha = tl.exp(max_score - new_max)
                 weights = tl.exp(scores - new_max[:, None])
-                weights = tl.where(valid[None, :], weights, 0.0)
-                values = _restore_int4_tile(value_bytes_ptr, value_scale_ptr, rows, valid, HEAD_SIZE)
-                acc = acc * alpha[:, None] + tl.sum(weights[:, :, None] * values[None, :, :], axis=1)
+                weights = tl.where(valid[None, :] & live[:, None], weights, 0.0)
+                values = _restore_int4_tile(value_bytes_ptr, value_scale_ptr, rows, valid, HEAD_SIZE).to(tl.bfloat16)
+                acc = acc * alpha[:, None] + tl.dot(weights.to(tl.bfloat16), values, out_dtype=tl.float32)
                 denom = denom * alpha + tl.sum(weights, axis=1)
                 max_score = new_max
             output = acc / denom[:, None]
@@ -269,6 +274,7 @@ if HAS_TRITON:
                 + (kv_head * GROUP + group)[:, None] * OUTPUT_HEAD_STRIDE
                 + cols[None, :],
                 output.to(tl.bfloat16),
+                mask=live[:, None],
             )
 
 

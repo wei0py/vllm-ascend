@@ -11,8 +11,8 @@
   1. Launch one program per KV head, striding across vector cores.
   2. Load the GQA group of BF16 query rows and the request sequence length.
   3. Walk the KV history in 16-token tiles. For each tile, resolve pages through the block table and unpack INT4 K once.
-  4. Score every query head in the group against that K tile and update each head's online-softmax statistics.
-  5. Unpack the matching INT4 V tile once, accumulate PV for the group, then normalize and store BF16 output.
+  4. Score the GQA group against that K tile with `tl.dot`, padding the group to 16 rows, and update online-softmax statistics.
+  5. Unpack the matching INT4 V tile once, accumulate PV with `tl.dot`, then normalize and store BF16 output.
 - **Supported modes**: Atlas A2 and Atlas A3. Hardware verification is pending. The current MixKV INT4 gather-plus-FIA path remains the production fallback.
 
 ## Parameters
