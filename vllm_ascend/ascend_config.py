@@ -673,6 +673,7 @@ class MixedKVCacheConfig:
     fuse_decode_kv_write: bool = False
     verify_fused_decode_kv: bool = False
     paged_qdq: bool = False
+    native_int8_decode: bool = True
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
     min_downshift_tokens: int = Field(default=1024, ge=1)
     trace: bool = False
