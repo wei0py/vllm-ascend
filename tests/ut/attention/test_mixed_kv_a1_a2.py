@@ -1446,3 +1446,28 @@ def test_prewarm_tp2_shards_global_calibration_and_consensus_fallback(fake_npu, 
     assert step.native_c8_layers == 0
     assert step.native_c8_fallback_reasons.get("fixed_calibration_file_missing", 0) == 1
     assert step.native_c8_layer_events[0]["decisions"] == {"r": "legacy"}
+
+
+def test_tp_migration_failure_coordination():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    device = torch.device("cpu")
+
+    def fake_group(aggregate):
+        def all_reduce(flag):
+            return flag.clone() * 0.0 + aggregate
+
+        return SimpleNamespace(world_size=2, all_reduce=all_reduce)
+
+    # Rank that did not fail learns peer failure from the FP32 one-element all-reduce.
+    with patch.object(parallel_state, "get_tp_group", return_value=fake_group(1.0)):
+        assert mixed_kv._native_c8_coordinate_migration_failure(False, device, 2) is True
+    # No rank failed: coordination returns False and keeps migration on the fast path.
+    with patch.object(parallel_state, "get_tp_group", return_value=fake_group(0.0)):
+        assert mixed_kv._native_c8_coordinate_migration_failure(False, device, 2) is False
+    # Local failure stays failed even if the collective path is unavailable.
+    assert mixed_kv._native_c8_coordinate_migration_failure(True, device, 2) is True
+    assert mixed_kv._native_c8_coordinate_migration_failure(False, device, 1) is False

@@ -1926,14 +1926,18 @@ def _native_c8_convert_history_layer(
     if not migrating_set:
         return (), 0, 0
     injected_layer = os.getenv("VLLM_ASCEND_TEST_FAIL_MIGRATION_LAYER")
+    injected_rank = os.getenv("VLLM_ASCEND_TEST_FAIL_MIGRATION_TP_RANK")
     layer_name = str(getattr(impl, "layer_name", None) or getattr(impl, "_layer_name", None) or "")
+    tp_rank, _ = _native_c8_tp_info(impl)
+    rank_matches = injected_rank is None or int(injected_rank) == tp_rank
     if (
         injected_layer
+        and rank_matches
         and injected_layer in layer_name
         and getattr(impl, "_native_c8_test_failed_layer", None) != layer_name
     ):
         impl._native_c8_test_failed_layer = layer_name
-        raise NativeC8LayoutError(f"injected mid-layer migration failure at {layer_name}")
+        raise NativeC8LayoutError(f"injected mid-layer migration failure at {layer_name} on tp_rank {tp_rank}")
     pages_info = _native_c8_pages(impl, caches, block_size, impl.num_kv_heads, impl.head_size)
     scales = getattr(impl, "_native_c8_scales", None)
     if pages_info is None or scales is None or not getattr(impl, "_native_c8_pages_ready", False):
@@ -2188,15 +2192,55 @@ def _native_c8_freeze_state(impl, step, key, value, caches, metadata, block_size
     return state
 
 
+def _native_c8_coordinate_migration_failure(failed: bool, device, tp_size: int) -> bool:
+    """Share migration failure across TP ranks before any rank enters attention collectives."""
+    if tp_size <= 1:
+        return failed
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        group = get_tp_group()
+        if int(group.world_size) <= 1:
+            return failed
+        flag = torch.tensor([1.0 if failed else 0.0], dtype=torch.float32, device=device)
+        gathered = group.all_reduce(flag)
+        return bool(float(gathered.item()) > 0.0)
+    except Exception:
+        return failed
+
+
 def _native_c8_prepare_layer(
     impl, step, key, value, caches, metadata, block_size: int
 ) -> tuple[NativeC8StepState, dict]:
     state = _native_c8_freeze_state(impl, step, key, value, caches, metadata, block_size)
     conversion = {"converted_ids": (), "tokens": 0, "bytes": 0}
     if state.migrating:
-        converted_ids, tokens, nbytes = _native_c8_convert_history_layer(
-            impl, step, caches, metadata, block_size, state.migrating
-        )
+        tp_rank, tp_size = _native_c8_tp_info(impl)
+        local_error: Exception | None = None
+        try:
+            converted_ids, tokens, nbytes = _native_c8_convert_history_layer(
+                impl, step, caches, metadata, block_size, state.migrating
+            )
+        except Exception as exc:
+            local_error = exc
+        if tp_size > 1:
+            any_failed = _native_c8_coordinate_migration_failure(
+                local_error is not None, caches[0].device, tp_size
+            )
+            if any_failed:
+                if local_error is not None:
+                    if isinstance(local_error, NativeC8LayoutError):
+                        raise local_error
+                    raise NativeC8LayoutError(
+                        f"tp_rank {tp_rank} failed native INT8 migration: {local_error}"
+                    ) from local_error
+                raise NativeC8LayoutError(
+                    "Peer TP rank failed native INT8 migration; aborting whole batch before attention."
+                )
+        elif local_error is not None:
+            raise local_error
+        if local_error is not None:
+            raise local_error
         conversion = {"converted_ids": converted_ids, "tokens": tokens, "bytes": nbytes}
         if tokens > 0:
             step.native_c8_migrated_layers += 1
