@@ -674,6 +674,9 @@ class MixedKVCacheConfig:
     verify_fused_decode_kv: bool = False
     paged_qdq: bool = False
     native_int8_decode: bool = False
+    split_mixed_layout: bool = False
+    native_int8_calibration_file: str | None = None
+    native_int8_capture_file: str | None = None
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
     min_downshift_tokens: int = Field(default=1024, ge=1)
     trace: bool = False
@@ -688,6 +691,12 @@ class MixedKVCacheConfig:
             raise ValueError("verify_fused_decode_kv requires fuse_decode_kv.")
         if self.paged_qdq and (not self.enabled or self.packed_pages or self.optimize_decode or self.fuse_decode_kv):
             raise ValueError("paged_qdq requires enabled and fixed KV pages with the other decode options off.")
+        if self.split_mixed_layout and not self.native_int8_decode:
+            raise ValueError("split_mixed_layout requires native_int8_decode.")
+        if self.native_int8_calibration_file is not None and not self.native_int8_decode:
+            raise ValueError("native_int8_calibration_file requires native_int8_decode.")
+        if self.native_int8_capture_file is not None and not self.native_int8_decode:
+            raise ValueError("native_int8_capture_file requires native_int8_decode.")
         return self
 
 

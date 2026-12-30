@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from functools import partial
 
 from vllm.exceptions import VLLMValidationError
@@ -8,6 +9,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import KVCachePackedMetadata
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, MixedKVArena, packed_attention_group_id
 
@@ -124,6 +126,26 @@ class MixedKVScheduler(Scheduler):
             formats[request_id] = (effective, convert)
         output.kv_cache_request_formats = formats
         return output
+
+    def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
+        """Recompute running requests whose mixed KV layout was invalidated."""
+        affected: set[str] = set()
+        remaining: set[str] = set()
+        timestamp = time.monotonic()
+        for req_id in failed_req_ids:
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            if request.status == RequestStatus.RUNNING:
+                if request in self.running:
+                    self.running.remove(request)
+                self._preempt_request(request, timestamp)
+                affected.add(req_id)
+            else:
+                remaining.add(req_id)
+        if remaining:
+            affected.update(super()._handle_failed_recving(remaining))
+        return affected
 
     def _reclaim_packed_pages(self, manager: PackedKVCacheManager) -> None:
         for request in reversed(self.running):

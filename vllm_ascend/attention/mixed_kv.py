@@ -10,6 +10,13 @@ from itertools import accumulate
 
 import torch
 
+from vllm_ascend.attention.native_c8_calibration import (
+    get_calibration_collector,
+    load_calibration_document,
+    load_calibration_entry,
+    model_snapshot_identity,
+    validate_calibration_document,
+)
 from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, units_for_precision
 
 
@@ -24,6 +31,7 @@ class FormatBatch:
     convert_rows: torch.Tensor
     query_ends: list[int]
     kv_ends: list[int]
+    identity_rows: bool = False
 
 
 @dataclass
@@ -100,6 +108,8 @@ class NativeC8Plan:
     query_spans: list[tuple[int, int]] = field(default_factory=list)
     write_slots_i32: torch.Tensor | None = None
     paged_prefill: NativeC8PrefillPlan | None = None
+    request_rows: tuple[int, ...] = ()
+    request_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -114,18 +124,78 @@ class NativeC8Scales:
     v_aq: torch.Tensor
 
 
+class NativeC8LayoutError(RuntimeError):
+    """Resident INT8 layout cannot be read safely until the request is recomputed."""
+
+
+@dataclass
+class NativeC8Layouts:
+    """Worker-scoped resident layout for each active request.
+
+    ``native`` means each layer's INT8 ND sidecar pages are authoritative;
+    ``legacy`` means each layer's BF16-row cache is authoritative.  Requests in
+    ``invalid`` had a failed conversion or partial forward and must not be read
+    again until the scheduler recomputes them.
+    """
+
+    layouts: dict[str, str] = field(default_factory=dict)
+    invalid: set[str] = field(default_factory=set)
+
+    def layout(self, request_id: str) -> str | None:
+        return self.layouts.get(request_id)
+
+    def is_invalid(self, request_id: str) -> bool:
+        return request_id in self.invalid
+
+    def register_new(self, request_id: str) -> None:
+        self.layouts.pop(request_id, None)
+        self.invalid.discard(request_id)
+
+    def clear(self, request_id: str) -> None:
+        self.register_new(request_id)
+
+    def commit(self, request_id: str, layout: str) -> None:
+        self.layouts[request_id] = layout
+        self.invalid.discard(request_id)
+
+    def mark_invalid(self, request_id: str) -> None:
+        self.layouts.pop(request_id, None)
+        self.invalid.add(request_id)
+
+
+@dataclass
+class NativeC8StepState:
+    """Per-step layout decisions frozen before the first attention layer."""
+
+    master_enabled: bool
+    split_enabled: bool
+    block_size: int
+    mixed_batch: bool
+    decisions: dict[str, str]
+    resident: dict[str, str | None]
+    migrating: tuple[str, ...]
+    pending: dict[str, str]
+    native_ids: tuple[str, ...]
+    legacy_ids: tuple[str, ...]
+    native_rows: tuple[int, ...]
+    legacy_rows: tuple[int, ...]
+    decision_reasons: dict[str, str] = field(default_factory=dict)
+    fallback_reasons: list[str] = field(default_factory=list)
+    failed: bool = False
+
+
 @dataclass
 class MixedKVStep:
     request_ids: tuple[str, ...]
     formats: dict[str, tuple[str, bool]]
     decode_request_ids: tuple[str, ...] = ()
-    plans: dict[tuple[int, int], list[FormatBatch]] = field(default_factory=dict)
+    plans: dict[tuple, list[FormatBatch]] = field(default_factory=dict)
     attention_layers: int = 0
     packed: PackedKVStep | None = None
     executed_formats: dict[str, int] | None = None
     converted_layers: int = 0
     optimize_decode: bool = False
-    decode_plans: dict[tuple[int, int], DecodePlan] = field(default_factory=dict)
+    decode_plans: dict[tuple, DecodePlan] = field(default_factory=dict)
     fia_calls: int = 0
     fuse_decode_kv: bool = False
     fuse_decode_kv_write: bool = False
@@ -138,15 +208,69 @@ class MixedKVStep:
     paged_qdq_plans: dict[tuple[int, int], PagedQDQPlan] = field(default_factory=dict)
     paged_qdq_layers: int = 0
     fused_qdq_layers: int = 0
-    native_c8_plans: dict[tuple[int, int], "NativeC8Plan | None"] = field(default_factory=dict)
+    native_c8_plans: dict[tuple, "NativeC8Plan | None"] = field(default_factory=dict)
     native_c8_layers: int = 0
     native_c8_decode_layers: int = 0
     native_c8_history_gathers: int = 0
     native_c8_fast: bool = False
+    layout_registry: NativeC8Layouts | None = None
+    native_step_state: NativeC8StepState | None = None
+    native_c8_convert_handled: set[str] = field(default_factory=set)
+    expected_attention_layers: int = 0
+    native_c8_migrated_layers: int = 0
+    native_c8_migration_tokens: int = 0
+    native_c8_migration_bytes: int = 0
+    native_c8_direct_request_layers: int = 0
+    native_c8_total_request_layers: int = 0
+    native_c8_native_fia_calls: int = 0
+    native_c8_legacy_fia_calls: int = 0
+    native_c8_mixed_layers: int = 0
+    native_c8_fallback_reasons: dict[str, int] = field(default_factory=dict)
+    native_c8_layer_events: list[dict] = field(default_factory=list)
+    native_failed_request_ids: tuple[str, ...] = ()
 
     @cached_property
     def uses_quantized_kv(self) -> bool:
         return any(precision != "bf16" for precision, _ in self.formats.values())
+
+    @property
+    def native_c8_extra_fia_calls(self) -> int:
+        return max(0, self.fia_calls - self.attention_layers)
+
+    @property
+    def native_c8_direct_coverage(self) -> float:
+        total = self.native_c8_total_request_layers
+        return self.native_c8_direct_request_layers / total if total else 0.0
+
+    def commit_native_layouts(self) -> None:
+        """Commit pending layout changes after every attention layer succeeded."""
+        state = self.native_step_state
+        if state is None:
+            return
+        if state.failed:
+            raise NativeC8LayoutError("Cannot commit layouts after a failed mixed KV step.")
+        if self.expected_attention_layers and self.attention_layers != self.expected_attention_layers:
+            raise NativeC8LayoutError(
+                "Cannot commit layouts before all attention layers complete: "
+                f"executed {self.attention_layers} of {self.expected_attention_layers}."
+            )
+        if self.layout_registry is not None:
+            for request_id, layout in state.pending.items():
+                self.layout_registry.commit(request_id, layout)
+        state.pending.clear()
+
+    def fail_native_layouts(self) -> None:
+        """Invalidate all requests touched by a failed forward so they recompute."""
+        state = self.native_step_state
+        affected = set(self.request_ids)
+        if state is not None:
+            state.failed = True
+            affected.update(state.pending)
+            state.pending.clear()
+        if self.layout_registry is not None:
+            for request_id in affected:
+                self.layout_registry.mark_invalid(request_id)
+        self.native_failed_request_ids = tuple(sorted(affected))
 
 
 active_mixed_kv_step: ContextVar[MixedKVStep | None] = ContextVar("active_mixed_kv_step", default=None)
@@ -293,7 +417,12 @@ def _read_write_packed(key, value, caches, plan: FormatBatch, *, compact=False):
     return kv
 
 
-def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch]:
+def _make_plan(
+    step: MixedKVStep,
+    metadata,
+    block_size: int,
+    request_rows: tuple[int, ...] | None = None,
+) -> list[FormatBatch]:
     query_ends = metadata.actual_seq_lengths_q
     seq_lens = metadata.seq_lens_list
     if len(query_ends) != len(step.request_ids) or len(seq_lens) != len(step.request_ids):
@@ -303,18 +432,22 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
     kernel_size = kernel_size or block_size
     kernel_blocks_per_page = block_size // kernel_size
     query_starts = [0, *query_ends[:-1]]
+    selected_rows = range(len(step.request_ids)) if request_rows is None else request_rows
     plans = []
     for precision in STORAGE_PRECISIONS:
-        request_rows = []
-        query_rows = []
-        conversions = []
-        query_lens = []
-        kv_lens = []
+        selected_for_precision: list[int] = []
+        query_rows: list[int] = []
+        conversions: list[int] = []
+        query_lens: list[int] = []
+        kv_lens: list[int] = []
         kv_start = 0
-        for row, request_id in enumerate(step.request_ids):
+        for row in selected_rows:
+            request_id = step.request_ids[row]
             effective, convert = step.formats[request_id]
             if effective != precision:
                 continue
+            if request_id in step.native_c8_convert_handled:
+                convert = False
             start, end, kv_len = query_starts[row], query_ends[row], seq_lens[row]
             query_len = end - start
             old_len = kv_len - query_len
@@ -323,7 +456,7 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
             if convert:
                 conversions.extend(range(kv_start, kv_start + old_len))
             query_rows.extend(range(start, end))
-            request_rows.append(row)
+            selected_for_precision.append(row)
             query_lens.append(query_len)
             kv_lens.append(kv_len)
             kv_start += kv_len
@@ -332,7 +465,7 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
 
         kv_ends = list(accumulate(kv_lens))
         repeats = _indices(kv_lens, table)
-        row_ids = torch.repeat_interleave(_indices(request_rows, table), repeats, output_size=kv_start)
+        row_ids = torch.repeat_interleave(_indices(selected_for_precision, table), repeats, output_size=kv_start)
         starts = torch.repeat_interleave(_indices([0, *kv_ends[:-1]], table), repeats, output_size=kv_start)
         position_ids = torch.arange(kv_start, device=table.device) - starts
         pages = table[row_ids, position_ids // kernel_size].long()
@@ -361,6 +494,7 @@ def _make_plan(step: MixedKVStep, metadata, block_size: int) -> list[FormatBatch
                 _indices(conversions, table),
                 list(accumulate(query_lens)),
                 kv_ends,
+                query_rows == list(range(len(query_rows))),
             )
         )
     return plans
@@ -389,7 +523,10 @@ def _read_write_fixed(key, value, caches, plan: FormatBatch, *, compact=False):
 
 
 def _make_decode_plan(formats: list[FormatBatch]) -> DecodePlan:
-    rows = torch.cat([plan.query_rows for plan in formats]) if len(formats) > 1 else None
+    if len(formats) == 1 and formats[0].identity_rows:
+        rows = None
+    else:
+        rows = torch.cat([plan.query_rows for plan in formats])
     kv_ends = []
     for plan in formats:
         start = kv_ends[-1] if kv_ends else 0
@@ -594,6 +731,7 @@ def _record_attention(
     fused=False,
     native_c8=False,
     native_c8_decode=False,
+    count_layer=True,
 ):
     if (counts := step.executed_formats) is not None:
         for precision in precisions:
@@ -603,7 +741,8 @@ def _record_attention(
         step.fused_kv_layers += int(fused)
         step.native_c8_layers += int(native_c8)
         step.native_c8_decode_layers += int(native_c8_decode)
-    step.attention_layers += 1
+    if count_layer:
+        step.attention_layers += 1
 
 
 def _make_paged_qdq_plan(step, metadata, block_size) -> PagedQDQPlan:
@@ -682,7 +821,6 @@ def prepare_paged_qdq(impl, step, key, value, kv_cache, metadata):
     return key, value
 
 
-_NATIVE_C8_LAYOUTS: dict[str, str] = {}
 _NATIVE_C8_KERNEL_WARMED = False
 
 
@@ -752,10 +890,72 @@ def warmup_native_c8_kernel(kv_heads: int, head_size: int) -> None:
         return
 
 
-def _native_c8_config_enabled(impl) -> bool:
+def _native_c8_config(impl) -> dict:
     config = getattr(getattr(impl, "vllm_config", None), "additional_config", None) or {}
-    mixed = config.get("mixed_kv_cache_config") or {}
-    return bool(mixed.get("native_int8_decode", False))
+    return config.get("mixed_kv_cache_config") or {}
+
+
+def _native_c8_config_enabled(impl) -> bool:
+    return bool(_native_c8_config(impl).get("native_int8_decode", False))
+
+
+def _native_c8_split_enabled(impl) -> bool:
+    return bool(_native_c8_config(impl).get("split_mixed_layout", False))
+
+
+def _native_c8_calibration_file(impl) -> str | None:
+    value = _native_c8_config(impl).get("native_int8_calibration_file")
+    return str(value) if value else None
+
+
+def _native_c8_capture_file(impl) -> str | None:
+    value = _native_c8_config(impl).get("native_int8_capture_file")
+    return str(value) if value else None
+
+
+def _native_c8_model_path(impl) -> str | None:
+    model_config = getattr(getattr(impl, "vllm_config", None), "model_config", None)
+    model = getattr(model_config, "model", None)
+    return str(model) if model else None
+
+
+def _native_c8_layer_name(impl) -> str | None:
+    return (
+        getattr(impl, "_layer_name", None)
+        or getattr(impl, "layer_name", None)
+        or getattr(impl, "_native_c8_layer_name", None)
+    )
+
+
+def _model_snapshot_identity(impl) -> dict[str, str] | None:
+    return model_snapshot_identity(_native_c8_model_path(impl))
+
+
+def _native_c8_read_fixed_calibration(impl) -> tuple[dict | None, str | None]:
+    path_value = _native_c8_calibration_file(impl)
+    if not path_value:
+        return None, None
+    return load_calibration_entry(
+        path_value,
+        _native_c8_model_path(impl),
+        _native_c8_layer_name(impl),
+        getattr(impl, "num_kv_heads", 0),
+        getattr(impl, "head_size", 0),
+    )
+
+
+def flush_native_c8_calibration(vllm_config) -> str | None:
+    """Persist frozen calibration scales collected during a capture run."""
+    config = (getattr(vllm_config, "additional_config", None) or {}).get("mixed_kv_cache_config") or {}
+    path_value = config.get("native_int8_capture_file")
+    if not path_value:
+        return None
+    collector = get_calibration_collector()
+    if not collector:
+        return None
+    model_config = getattr(vllm_config, "model_config", None)
+    model_path = getattr(model_config, "model", None)
+    return collector.flush(str(path_value), model_path)
 
 
 def _native_c8_pages(impl, caches, block_size: int, kv_heads: int, head_size: int):
@@ -787,6 +987,29 @@ def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int 
     warmed_calibration = False
     warmed_decode = False
     warmed_prefill = False
+    mixed_impls: dict[str, object] = {}
+    for name, layer in layers.items():
+        impl = getattr(layer, "impl", None)
+        if impl is None or not getattr(impl, "mixed_kv_enabled", False):
+            continue
+        if not _native_c8_config_enabled(impl):
+            continue
+        impl._native_c8_layer_name = getattr(layer, "layer_name", None) or name
+        mixed_impls[str(impl._native_c8_layer_name)] = impl
+    if mixed_impls:
+        first = next(iter(mixed_impls.values()))
+        calibration_path = _native_c8_calibration_file(first)
+        if calibration_path:
+            document, reason = load_calibration_document(calibration_path)
+            if document is not None:
+                reason = validate_calibration_document(
+                    document,
+                    _native_c8_model_path(first),
+                    {name: (impl.num_kv_heads, impl.head_size) for name, impl in mixed_impls.items()},
+                )
+            if reason is not None:
+                for impl in mixed_impls.values():
+                    impl._native_c8_calibration_unavailable_reason = reason
     for layer in layers.values():
         impl = getattr(layer, "impl", None)
         if impl is None or not getattr(impl, "mixed_kv_enabled", False):
@@ -923,12 +1146,59 @@ def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int 
                 pass
 
 
+def _native_c8_build_scales(k_scale: torch.Tensor, v_scale: torch.Tensor) -> NativeC8Scales:
+    heads = k_scale.shape[-2]
+    head_size = k_scale.shape[-1]
+    device = k_scale.device
+
+    def finish(scale):
+        scale = scale.reshape(1, heads, head_size).contiguous()
+        inv = scale.reciprocal().reshape(heads, head_size).contiguous()
+        offset = torch.zeros((heads, head_size), dtype=torch.bfloat16, device=device)
+        antiquant = scale.view(1, heads, 1, head_size).contiguous()
+        return scale, inv, offset, antiquant
+
+    k_s, k_inv, k_off, k_aq = finish(k_scale)
+    v_s, v_inv, v_off, v_aq = finish(v_scale)
+    return NativeC8Scales(k_s, v_s, k_inv, v_inv, k_off, v_off, k_aq, v_aq)
+
+
 def _native_c8_scales(impl, key_rows: torch.Tensor, value_rows: torch.Tensor) -> NativeC8Scales | None:
     scales = getattr(impl, "_native_c8_scales", None)
     if scales is not None:
+        # Resident pages keep the scales they were written with.
         return scales
     heads = impl.num_kv_heads
     head_size = impl.head_size
+    if _native_c8_calibration_file(impl):
+        unavailable = getattr(impl, "_native_c8_calibration_unavailable_reason", None)
+        if unavailable:
+            impl._native_c8_calibration_missing_reason = unavailable
+            return None
+        entry, reason = _native_c8_read_fixed_calibration(impl)
+        if entry is None:
+            impl._native_c8_calibration_missing_reason = reason
+            return None
+        try:
+            k_scale = torch.tensor(
+                entry["k_scale"], dtype=torch.float32, device=key_rows.device
+            ).reshape(1, heads, head_size)
+            v_scale = torch.tensor(
+                entry["v_scale"], dtype=torch.float32, device=key_rows.device
+            ).reshape(1, heads, head_size)
+            if not (
+                torch.isfinite(k_scale).all()
+                and torch.isfinite(v_scale).all()
+                and (k_scale > 0).all()
+                and (v_scale > 0).all()
+            ):
+                raise ValueError("fixed calibration scales must be positive finite")
+            scales = _native_c8_build_scales(k_scale.to(torch.bfloat16), v_scale.to(torch.bfloat16))
+        except Exception:
+            impl._native_c8_calibration_missing_reason = "fixed_calibration_invalid"
+            return None
+        impl._native_c8_scales = scales
+        return scales
     if key_rows.ndim != 3 or tuple(key_rows.shape[1:]) != (heads, head_size):
         return None
     if value_rows.shape != key_rows.shape:
@@ -936,63 +1206,76 @@ def _native_c8_scales(impl, key_rows: torch.Tensor, value_rows: torch.Tensor) ->
 
     def calibrate(data: torch.Tensor):
         amax = data.reshape(-1, heads, head_size).float().abs().amax(dim=0, keepdim=True)
-        scale = (amax * (1.25 / 127.0)).clamp_min(torch.finfo(torch.float32).tiny).to(torch.bfloat16)
-        scale = scale.contiguous()
-        inv = scale.reciprocal().reshape(heads, head_size).contiguous()
-        offset = torch.zeros((heads, head_size), dtype=torch.bfloat16, device=data.device)
-        antiquant = scale.view(1, heads, 1, head_size).contiguous()
-        return scale, inv, offset, antiquant
+        return (amax * (1.25 / 127.0)).clamp_min(torch.finfo(torch.float32).tiny).to(torch.bfloat16).contiguous()
 
-    k_scale, k_inv, k_offset, k_aq = calibrate(key_rows)
-    v_scale, v_inv, v_offset, v_aq = calibrate(value_rows)
-    scales = NativeC8Scales(k_scale, v_scale, k_inv, v_inv, k_offset, v_offset, k_aq, v_aq)
+    scales = _native_c8_build_scales(calibrate(key_rows), calibrate(value_rows))
     impl._native_c8_scales = scales
     return scales
 
 
-def _native_c8_plan(step, metadata, block_size: int, kernel_block_size: int):
-    """Build the pure-INT8 query, write and kernel-page plan for one step."""
+def _native_c8_plan(
+    step,
+    metadata,
+    block_size: int,
+    kernel_block_size: int,
+    request_rows: tuple[int, ...] | None = None,
+) -> NativeC8Plan | None:
+    """Build the native INT8 query, write and kernel-page plan for a sub-batch."""
     count = len(step.request_ids)
-    query_ends = metadata.actual_seq_lengths_q
-    seq_lens = metadata.seq_lens_list
-    if len(query_ends) != count or len(seq_lens) != count or not count:
+    query_ends_all = metadata.actual_seq_lengths_q
+    seq_lens_all = metadata.seq_lens_list
+    if len(query_ends_all) != count or len(seq_lens_all) != count or not count:
         return None
-    query_starts = [0, *query_ends[:-1]]
-    rows: list[int] = []
+    query_starts_all = [0, *query_ends_all[:-1]]
+    selected_rows = tuple(range(count)) if request_rows is None else tuple(request_rows)
+    if not selected_rows:
+        return None
+    decode_ids = set(step.decode_request_ids)
+    query_rows: list[int] = []
     query_lens: list[int] = []
     query_spans: list[tuple[int, int]] = []
-    for row, request_id in enumerate(step.request_ids):
+    seq_lens: list[int] = []
+    request_ids: list[str] = []
+    for row in selected_rows:
+        request_id = step.request_ids[row]
         precision, convert = step.formats[request_id]
         if precision != "int8" or convert:
             return None
-        start, end = query_starts[row], query_ends[row]
+        start, end = query_starts_all[row], query_ends_all[row]
         query_len = end - start
-        kv_len = seq_lens[row]
+        kv_len = int(seq_lens_all[row])
         if query_len <= 0 or kv_len < query_len:
             return None
-        rows.extend(range(start, end))
+        query_rows.extend(range(start, end))
         query_lens.append(query_len)
         query_spans.append((start, end))
-    if not rows:
+        seq_lens.append(kv_len)
+        request_ids.append(request_id)
+    if not query_rows:
         return None
     table = metadata.block_tables
-    row_ids = _indices(rows, table)
+    row_ids = _indices(query_rows, table)
     write_slots = metadata.slot_mapping.index_select(0, row_ids).long()
-    decode = all(length == 1 for length in query_lens) and len(step.decode_request_ids) == count
+    decode = all(length == 1 for length in query_lens) and all(rid in decode_ids for rid in request_ids)
     kernel_table = None
     if decode:
-        max_kernel = max((int(length) + kernel_block_size - 1) // kernel_block_size for length in seq_lens)
-        kernel_table = table[:count, :max_kernel].to(dtype=torch.int32).contiguous()
+        max_kernel = max((length + kernel_block_size - 1) // kernel_block_size for length in seq_lens)
+        table_rows = _indices(list(selected_rows), table)
+        kernel_table = table.index_select(0, table_rows)[:, :max_kernel].to(dtype=torch.int32).contiguous()
     return NativeC8Plan(
         row_ids,
         list(accumulate(query_lens)),
         list(accumulate(seq_lens)),
         write_slots,
         kernel_table,
-        list(seq_lens),
+        seq_lens,
         decode,
-        rows == list(range(len(rows))),
+        query_rows == list(range(len(query_rows))),
         query_spans,
+        None,
+        None,
+        selected_rows,
+        tuple(request_ids),
     )
 
 
@@ -1121,10 +1404,11 @@ def _native_c8_dequant_decode_kv(
 ):
     """Expand native INT8 ND pages to BF16 TND only for prefill/chunked steps."""
     table = metadata.block_tables
+    request_rows = plan.request_rows or tuple(range(len(plan.seq_lens)))
     rows = []
-    for row, length in enumerate(plan.seq_lens):
+    for table_row, length in zip(request_rows, plan.seq_lens, strict=True):
         positions = torch.arange(int(length), device=table.device)
-        logical_pages = table[row, positions // block_size].long()
+        logical_pages = table[table_row, positions // block_size].long()
         offsets = positions % block_size
         rows.append(logical_pages * block_size + offsets)
     if not rows:
@@ -1219,7 +1503,9 @@ def _paged_bf16_attention(
 
 def _make_c8_prefill_plan(plan: NativeC8Plan, metadata) -> NativeC8PrefillPlan:
     count = len(plan.query_spans)
-    table = metadata.block_tables[:count].to(dtype=torch.int32).contiguous()
+    request_rows = plan.request_rows or tuple(range(count))
+    table_rows = _indices(list(request_rows), metadata.block_tables)
+    table = metadata.block_tables.index_select(0, table_rows).to(dtype=torch.int32).contiguous()
     decode_requests = [i for i, (start, end) in enumerate(plan.query_spans) if end - start == 1]
     prefill_requests = [i for i, (start, end) in enumerate(plan.query_spans) if end - start > 1]
     prefill = NativeC8PrefillPlan(prefixed=True)
@@ -1229,8 +1515,8 @@ def _make_c8_prefill_plan(plan: NativeC8Plan, metadata) -> NativeC8PrefillPlan:
         request_rows = _indices(decode_requests, table)
         prefill.decode_block_table = table.index_select(0, request_rows)
         prefill.decode_seq_lens = [plan.seq_lens[i] for i in decode_requests]
-        prefill.decode_start = decode_row_ids[0]
-        prefill.decode_contiguous = decode_row_ids == list(
+        prefill.decode_start = decode_row_ids[0] if decode_row_ids else -1
+        prefill.decode_contiguous = bool(decode_row_ids) and decode_row_ids == list(
             range(prefill.decode_start, prefill.decode_start + len(decode_row_ids))
         )
     if prefill_requests:
@@ -1245,9 +1531,8 @@ def _make_c8_prefill_plan(plan: NativeC8Plan, metadata) -> NativeC8PrefillPlan:
         prefill.prefill_block_table = table.index_select(0, request_rows)
         prefill.prefill_q_ends = list(accumulate(query_lens))
         prefill.prefill_kv_lens = [plan.seq_lens[i] for i in prefill_requests]
-        prefill.prefill_identity_rows = row_ids == list(range(len(row_ids)))
-        prefill.prefill_start = row_ids[0]
-        prefill.prefill_contiguous = row_ids == list(
+        prefill.prefill_start = row_ids[0] if row_ids else -1
+        prefill.prefill_contiguous = bool(row_ids) and row_ids == list(
             range(prefill.prefill_start, prefill.prefill_start + len(row_ids))
         )
     return prefill
@@ -1316,8 +1601,6 @@ def _native_c8_prefill_paged(
         row_count = prefill.prefill_rows.numel()
         if prefill.prefill_contiguous:
             prefill_query = query[prefill.prefill_start : prefill.prefill_start + row_count]
-        elif prefill.prefill_identity_rows:
-            prefill_query = query_rows[:row_count] if plan.identity_rows else query[:row_count]
         else:
             prefill_query = query.index_select(0, prefill.prefill_rows)
         result = _paged_bf16_attention(
@@ -1333,27 +1616,47 @@ def _native_c8_prefill_paged(
         )
         if prefill.prefill_contiguous:
             output[prefill.prefill_start : prefill.prefill_start + row_count].copy_(result)
-        elif prefill.prefill_identity_rows and plan.identity_rows:
-            output[:row_count].copy_(result)
         else:
             output.index_copy_(0, prefill.prefill_rows, result)
         calls += 1
     return calls
 
-def _forward_native_c8(impl, step, query, key, value, caches, metadata, output, plan_key, block_size):
+def _native_c8_layer_pages(impl, caches, block_size: int):
     pages = getattr(impl, "_native_c8_pages_cache", None)
     kernel_block_size = getattr(impl, "_native_c8_kernel_block_size", None)
     if pages is None or kernel_block_size is None:
         pages_info = _native_c8_pages(impl, caches, block_size, impl.num_kv_heads, impl.head_size)
         if pages_info is None:
-            return None
+            return None, None
         pages, kernel_block_size = pages_info
         impl._native_c8_kernel_block_size = kernel_block_size
-    if plan_key not in step.native_c8_plans:
-        step.native_c8_plans[plan_key] = _native_c8_plan(
-            step, metadata, block_size, kernel_block_size
+    return pages, kernel_block_size
+
+
+def _forward_native_c8(
+    impl,
+    step,
+    query,
+    key,
+    value,
+    caches,
+    metadata,
+    output,
+    plan_key,
+    block_size: int,
+    *,
+    request_rows: tuple[int, ...] | None = None,
+    count_layer: bool = True,
+):
+    pages, kernel_block_size = _native_c8_layer_pages(impl, caches, block_size)
+    if pages is None:
+        return None
+    plan_cache_key = (plan_key, request_rows)
+    if plan_cache_key not in step.native_c8_plans:
+        step.native_c8_plans[plan_cache_key] = _native_c8_plan(
+            step, metadata, block_size, kernel_block_size, request_rows
         )
-    plan = step.native_c8_plans[plan_key]
+    plan = step.native_c8_plans[plan_cache_key]
     if plan is None:
         return None
     token_count = len(plan.query_rows)
@@ -1374,7 +1677,10 @@ def _forward_native_c8(impl, step, query, key, value, caches, metadata, output, 
         scales = _native_c8_scales(impl, key_rows, value_rows)
     if scales is None:
         return None
+    if _native_c8_capture_file(impl):
+        get_calibration_collector().observe(_native_c8_layer_name(impl), key_rows, value_rows)
     _native_c8_write(impl, plan, key_rows, value_rows, pages, scales)
+    impl._native_c8_pages_ready = True
     if plan.decode:
         from vllm_ascend.attention.paged_c8 import decode_paged_c8
 
@@ -1395,7 +1701,10 @@ def _forward_native_c8(impl, step, query, key, value, caches, metadata, output, 
             output[:token_count].copy_(result)
         else:
             output.index_copy_(0, plan.query_rows, result)
-        _record_attention(step, ("int8",), 1, native_c8=True, native_c8_decode=True)
+        step.native_c8_native_fia_calls += 1
+        _record_attention(
+            step, ("int8",), 1, native_c8=True, native_c8_decode=True, count_layer=count_layer
+        )
         return output
 
     calls = _native_c8_prefill_paged(
@@ -1414,7 +1723,8 @@ def _forward_native_c8(impl, step, query, key, value, caches, metadata, output, 
         kernel_block_size,
     )
     if calls is not None:
-        _record_attention(step, ("int8",), calls, native_c8=True)
+        step.native_c8_native_fia_calls += calls
+        _record_attention(step, ("int8",), calls, native_c8=True, count_layer=count_layer)
         return output
     query_lens = [end - start for start, end in zip([0, *plan.query_ends[:-1]], plan.query_ends, strict=True)]
     if all(seq_len == query_len for seq_len, query_len in zip(plan.seq_lens, query_lens, strict=True)):
@@ -1431,102 +1741,356 @@ def _forward_native_c8(impl, step, query, key, value, caches, metadata, output, 
         output[:token_count].copy_(result)
     else:
         output.index_copy_(0, plan.query_rows, result)
-    _record_attention(step, ("int8",), 1, native_c8=True)
+    step.native_c8_native_fia_calls += 1
+    _record_attention(step, ["int8"], 1, native_c8=True, count_layer=count_layer)
     return output
 
 
-def _native_c8_to_legacy(impl, step, caches, metadata, block_size: int) -> None:
-    """Convert resident native INT8 pages back to the legacy BF16-row layout.
+def _native_c8_conversion_bytes(history_len: int, heads: int, head_size: int, precision: str) -> int:
+    if precision == "bf16":
+        return history_len * 2 * heads * head_size * 2
+    payload = head_size // 2 if precision == "int4" else head_size
+    return history_len * 2 * heads * payload + history_len * 2 * heads * 4
 
-    This is only used if a request first cached as native INT8 later shares a
-    batch with another format.  The legacy path can then run unchanged.
+
+def _native_c8_convert_history_layer(
+    impl,
+    step,
+    caches,
+    metadata,
+    block_size: int,
+    migrating: tuple[str, ...],
+) -> tuple[tuple[str, ...], int, int]:
+    """Convert one layer's resident native history rows to the legacy row layout.
+
+    All positions are validated before the first cache write so a failure cannot
+    leave a request half-converted within this layer; the caller still marks the
+    whole step invalid if any later write raises.
     """
+    migrating_set = set(migrating)
+    if not migrating_set:
+        return (), 0, 0
     pages_info = _native_c8_pages(impl, caches, block_size, impl.num_kv_heads, impl.head_size)
     scales = getattr(impl, "_native_c8_scales", None)
-    if pages_info is None or scales is None:
-        raise RuntimeError("Native INT8 request cannot fall back to the legacy layout without calibrated pages.")
+    if pages_info is None or scales is None or not getattr(impl, "_native_c8_pages_ready", False):
+        raise NativeC8LayoutError(
+            "Native INT8 request cannot migrate to the legacy layout without calibrated pages and scales."
+        )
     pages, _ = pages_info
     query_ends = metadata.actual_seq_lengths_q
     seq_lens = metadata.seq_lens_list
+    if len(query_ends) != len(step.request_ids) or len(seq_lens) != len(step.request_ids):
+        raise NativeC8LayoutError("Cannot migrate native history with mismatched request metadata.")
     query_starts = [0, *query_ends[:-1]]
     table = metadata.block_tables
     heads = impl.num_kv_heads
     head_size = impl.head_size
     raw_keys = pages[0].reshape(-1, heads * head_size)
     raw_values = pages[1].reshape(-1, heads * head_size)
+
+    planned: list[tuple[str, str, torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
+    total_tokens = 0
+    total_bytes = 0
+    converted_ids: list[str] = []
     for row, request_id in enumerate(step.request_ids):
-        if _NATIVE_C8_LAYOUTS.get(request_id) != "native":
+        if request_id not in migrating_set:
             continue
+        converted_ids.append(request_id)
+        precision, _ = step.formats[request_id]
+        if precision not in STORAGE_PRECISIONS:
+            raise NativeC8LayoutError(f"Unknown legacy precision {precision!r} for request {request_id!r}.")
         query_len = query_ends[row] - query_starts[row]
         history_len = int(seq_lens[row]) - query_len
-        if history_len > 0:
-            positions = torch.arange(history_len, device=table.device)
-            logical_pages = table[row, positions // block_size].long()
-            offsets = positions % block_size
-            flat_rows = logical_pages * block_size + offsets
-            keys = raw_keys.index_select(0, flat_rows).reshape(-1, heads, head_size).float()
-            values = raw_values.index_select(0, flat_rows).reshape(-1, heads, head_size).float()
-            keys = (keys * scales.k_scale).to(torch.bfloat16)
-            values = (values * scales.v_scale).to(torch.bfloat16)
-            write_quantized(caches[0], logical_pages, offsets, keys, "int8")
-            write_quantized(caches[1], logical_pages, offsets, values, "int8")
-        _NATIVE_C8_LAYOUTS[request_id] = "legacy"
+        if history_len <= 0:
+            continue
+        if history_len > seq_lens[row] or row >= table.shape[0]:
+            raise NativeC8LayoutError(f"Invalid native history length for request {request_id!r}.")
+        positions = torch.arange(history_len, device=table.device)
+        logical_pages = table[row, positions // block_size].long()
+        offsets = positions % block_size
+        flat_rows = logical_pages * block_size + offsets
+        if flat_rows.numel() and int(flat_rows.max().item()) >= raw_keys.shape[0]:
+            raise NativeC8LayoutError(f"Native history page out of range for request {request_id!r}.")
+        if int(logical_pages.max().item()) >= caches[0].shape[0] if logical_pages.numel() else False:
+            raise NativeC8LayoutError(f"Legacy cache page out of range for request {request_id!r}.")
+        planned.append((request_id, precision, logical_pages, offsets, flat_rows, history_len))
+        total_tokens += history_len
+        total_bytes += _native_c8_conversion_bytes(history_len, heads, head_size, precision)
+
+    for request_id, precision, logical_pages, offsets, flat_rows, _ in planned:
+        keys = raw_keys.index_select(0, flat_rows).reshape(-1, heads, head_size).float()
+        values = raw_values.index_select(0, flat_rows).reshape(-1, heads, head_size).float()
+        keys = (keys * scales.k_scale).to(torch.bfloat16)
+        values = (values * scales.v_scale).to(torch.bfloat16)
+        if precision == "bf16":
+            caches[0][logical_pages, offsets] = keys
+            caches[1][logical_pages, offsets] = values
+        else:
+            write_quantized(caches[0], logical_pages, offsets, keys, precision)
+            write_quantized(caches[1], logical_pages, offsets, values, precision)
+    step.native_c8_convert_handled.update(converted_ids)
+    return tuple(converted_ids), total_tokens, total_bytes
 
 
-def _native_c8_try_dispatch(impl, step, query, key, value, caches, metadata, output, block_size, plan_key):
-    """Route pure-INT8 batches to calibrated native ND pages before legacy gather."""
-    if step.native_c8_fast:
-        return _forward_native_c8(impl, step, query, key, value, caches, metadata, output, plan_key, block_size)
-    if not _native_c8_config_enabled(impl) or step.packed is not None or impl.use_bnsd_kv_cache:
-        return None
-    if key is None or value is None:
-        # Calibration is required before the first write.  A step without K/V
-        # cannot initialize scales, so keep the legacy path.
-        return None
-    int8_requests = [request_id for request_id in step.request_ids if step.formats[request_id][0] == "int8"]
-    if not int8_requests:
-        return None
-    pure_native = len(int8_requests) == len(step.request_ids) and all(
-        not step.formats[request_id][1] for request_id in int8_requests
+def _native_c8_capable(impl, step, key, value, caches, block_size: int) -> bool:
+    return (
+        step.packed is None
+        and not impl.use_bnsd_kv_cache
+        and block_size == 128
+        and caches[0].ndim == 4
+        and caches[0].dtype == torch.bfloat16
+        and key is not None
+        and value is not None
+        and key.ndim == 3
+        and value.ndim == 3
+        and tuple(key.shape[1:]) == (impl.num_kv_heads, impl.head_size)
+        and value.shape == key.shape
     )
-    if not pure_native:
-        if any(_NATIVE_C8_LAYOUTS.get(request_id) == "native" for request_id in int8_requests):
-            _native_c8_to_legacy(impl, step, caches, metadata, block_size)
-        for request_id in int8_requests:
-            _NATIVE_C8_LAYOUTS.setdefault(request_id, "legacy")
-        return None
-    if any(_NATIVE_C8_LAYOUTS.get(request_id) == "legacy" for request_id in int8_requests):
-        return None
-    if block_size != 128:
-        return None
-    result = _forward_native_c8(impl, step, query, key, value, caches, metadata, output, plan_key, block_size)
-    if result is not None:
-        for request_id in int8_requests:
-            _NATIVE_C8_LAYOUTS[request_id] = "native"
-        step.native_c8_fast = True
-    elif any(_NATIVE_C8_LAYOUTS.get(request_id) == "native" for request_id in int8_requests):
-        _native_c8_to_legacy(impl, step, caches, metadata, block_size)
-    return result
 
 
-def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
-    """Run mixed attention with the cache path supported by the current batch."""
-    if key is None or value is None or len(kv_cache) != 2 or not metadata.causal:
-        raise ValueError("Mixed KV requires causal attention with dedicated K and V.")
-    caches = tuple(kv_cache)
-    if step.packed is None and impl.use_bnsd_kv_cache:
-        caches = tuple(cache.transpose(1, 2) for cache in caches)
-    if any(cache.ndim != 4 or cache.stride(-1) != 1 for cache in caches):
-        raise ValueError("Mixed KV requires four-dimensional ND cache tensors.")
-    block_size = caches[0].shape[1]
-    plan_key = (id(metadata), block_size)
-    native_result = _native_c8_try_dispatch(
-        impl, step, query, key, value, caches, metadata, output, block_size, plan_key
+def _native_c8_freeze_state(impl, step, key, value, caches, metadata, block_size: int) -> NativeC8StepState:
+    base_capable = _native_c8_capable(impl, step, key, value, caches, block_size)
+    state = step.native_step_state
+    if state is not None:
+        if state.failed:
+            raise NativeC8LayoutError("Mixed KV layout state is invalid; request must be recomputed.")
+        if state.block_size != block_size:
+            raise NativeC8LayoutError(
+                f"Mixed KV attention layers disagree on block size within a step: {state.block_size} vs {block_size}."
+            )
+        if state.native_rows:
+            if not base_capable:
+                raise NativeC8LayoutError(
+                    "A later mixed KV attention layer lost the native INT8 layout capability."
+                )
+            if _native_c8_calibration_file(impl) and getattr(impl, "_native_c8_scales", None) is None:
+                entry, reason = _native_c8_read_fixed_calibration(impl)
+                if entry is None:
+                    raise NativeC8LayoutError(
+                        f"A later mixed KV attention layer cannot load fixed calibration: {reason}."
+                    )
+        if state.migrating and (
+            not getattr(impl, "_native_c8_pages_ready", False)
+            or getattr(impl, "_native_c8_scales", None) is None
+        ):
+            raise NativeC8LayoutError(
+                "A later mixed KV attention layer cannot migrate resident native pages."
+            )
+        return state
+
+    registry = step.layout_registry
+    if registry is None:
+        registry = NativeC8Layouts()
+        step.layout_registry = registry
+    master = _native_c8_config_enabled(impl)
+    split = _native_c8_split_enabled(impl)
+    scales = getattr(impl, "_native_c8_scales", None)
+    fixed_calibration = bool(_native_c8_calibration_file(impl))
+    resident: dict[str, str | None] = {}
+    decisions: dict[str, str] = {}
+    reasons: dict[str, str] = {}
+    fallback_reasons: list[str] = []
+
+    for request_id in step.request_ids:
+        if registry.is_invalid(request_id):
+            raise NativeC8LayoutError(
+                f"Request {request_id!r} has invalid mixed KV layout state and must be recomputed."
+            )
+        res = registry.layout(request_id)
+        resident[request_id] = res
+        precision, convert = step.formats[request_id]
+        if res == "native":
+            if scales is None:
+                raise NativeC8LayoutError(
+                    f"Request {request_id!r} has native pages but this layer has no calibration scales."
+                )
+            if not base_capable:
+                raise NativeC8LayoutError(
+                    f"Request {request_id!r} has native pages but the current mixed KV layout cannot read them."
+                )
+            if not getattr(impl, "_native_c8_pages_ready", False):
+                raise NativeC8LayoutError(
+                    f"Request {request_id!r} has native pages but this layer never wrote them."
+                )
+            if precision == "int8" and not convert:
+                decisions[request_id] = "native"
+                reasons[request_id] = "resident_native" if master else "resident_native_draining_master_off"
+            else:
+                decisions[request_id] = "legacy"
+                reasons[request_id] = (
+                    f"native_migrate_convert_{precision}" if convert else f"native_migrate_format_{precision}"
+                )
+                fallback_reasons.append(reasons[request_id])
+        elif res == "legacy":
+            decisions[request_id] = "legacy"
+            reasons[request_id] = "resident_legacy"
+        else:
+            if precision != "int8":
+                decisions[request_id] = "legacy"
+                reasons[request_id] = f"precision_{precision}"
+            elif convert:
+                decisions[request_id] = "legacy"
+                reasons[request_id] = "convert_flag"
+                fallback_reasons.append(reasons[request_id])
+            elif not base_capable:
+                decisions[request_id] = "legacy"
+                reasons[request_id] = "native_capability_unavailable"
+                fallback_reasons.append(reasons[request_id])
+            elif not master:
+                decisions[request_id] = "legacy"
+                reasons[request_id] = "master_disabled"
+                fallback_reasons.append(reasons[request_id])
+            else:
+                decisions[request_id] = "native"
+                reasons[request_id] = "new_int8_fixed_calibration" if fixed_calibration else "new_int8"
+
+    if not split and any(decisions[r] == "legacy" for r in step.request_ids):
+        for request_id in step.request_ids:
+            if decisions[request_id] != "native":
+                continue
+            decisions[request_id] = "legacy"
+            if resident[request_id] == "native":
+                reasons[request_id] = "native_migrate_mixed_batch_without_split"
+                fallback_reasons.append(reasons[request_id])
+            else:
+                reasons[request_id] = "new_legacy_mixed_batch_without_split"
+
+    native_rows = tuple(i for i, r in enumerate(step.request_ids) if decisions[r] == "native")
+    if native_rows:
+        from vllm_ascend.attention.paged_c8 import C8_KERNEL_BLOCK_SIZE
+
+        def downgrade_native(reason: str) -> None:
+            nonlocal native_rows
+            for row in native_rows:
+                request_id = step.request_ids[row]
+                if resident[request_id] == "native":
+                    raise NativeC8LayoutError(
+                        f"Resident native request {request_id!r} cannot continue: {reason}."
+                    )
+                decisions[request_id] = "legacy"
+                reasons[request_id] = reason
+                fallback_reasons.append(reason)
+            native_rows = ()
+
+        plan = _native_c8_plan(step, metadata, block_size, C8_KERNEL_BLOCK_SIZE, native_rows)
+        if plan is None:
+            downgrade_native("native_plan_unavailable")
+        else:
+            if scales is None:
+                token_count = len(plan.query_rows)
+                if plan.identity_rows:
+                    key_rows = key[:token_count]
+                    value_rows = value[:token_count]
+                else:
+                    key_rows = key.index_select(0, plan.query_rows)
+                    value_rows = value.index_select(0, plan.query_rows)
+                scales = _native_c8_scales(impl, key_rows, value_rows)
+                if scales is None:
+                    reason = getattr(impl, "_native_c8_calibration_missing_reason", None) or "missing_calibration"
+                    downgrade_native(reason)
+            if native_rows:
+                pages, kernel_block_size = _native_c8_layer_pages(impl, caches, block_size)
+                if pages is None:
+                    downgrade_native("native_pages_unavailable")
+                else:
+                    impl._native_c8_kernel_block_size = kernel_block_size
+
+    native_ids = tuple(r for r in step.request_ids if decisions[r] == "native")
+    legacy_ids = tuple(r for r in step.request_ids if decisions[r] == "legacy")
+    native_rows = tuple(i for i, r in enumerate(step.request_ids) if decisions[r] == "native")
+    legacy_rows = tuple(i for i, r in enumerate(step.request_ids) if decisions[r] == "legacy")
+    migrating = tuple(
+        r for r in step.request_ids if resident.get(r) == "native" and decisions[r] == "legacy"
     )
-    if native_result is not None:
-        return native_result
+    state = NativeC8StepState(
+        master_enabled=master,
+        split_enabled=split,
+        block_size=block_size,
+        mixed_batch=bool(native_ids and legacy_ids),
+        decisions=decisions,
+        resident=resident,
+        migrating=migrating,
+        pending=dict(decisions),
+        native_ids=native_ids,
+        legacy_ids=legacy_ids,
+        native_rows=native_rows,
+        legacy_rows=legacy_rows,
+        decision_reasons=reasons,
+        fallback_reasons=fallback_reasons,
+    )
+    step.native_step_state = state
+    for reason in fallback_reasons:
+        step.native_c8_fallback_reasons[reason] = step.native_c8_fallback_reasons.get(reason, 0) + 1
+    return state
+
+
+def _native_c8_prepare_layer(
+    impl, step, key, value, caches, metadata, block_size: int
+) -> tuple[NativeC8StepState, dict]:
+    state = _native_c8_freeze_state(impl, step, key, value, caches, metadata, block_size)
+    conversion = {"converted_ids": (), "tokens": 0, "bytes": 0}
+    if state.migrating:
+        converted_ids, tokens, nbytes = _native_c8_convert_history_layer(
+            impl, step, caches, metadata, block_size, state.migrating
+        )
+        conversion = {"converted_ids": converted_ids, "tokens": tokens, "bytes": nbytes}
+        if tokens > 0:
+            step.native_c8_migrated_layers += 1
+        step.native_c8_migration_tokens += tokens
+        step.native_c8_migration_bytes += nbytes
+    return state, conversion
+
+
+def _native_c8_record_layer_event(
+    step,
+    impl,
+    state: NativeC8StepState,
+    conversion: dict,
+    native_fia_calls: int,
+    legacy_fia_calls: int,
+    block_size: int,
+) -> None:
+    if step.executed_formats is None:
+        return
+    step.native_c8_layer_events.append(
+        {
+            "layer": getattr(impl, "_layer_name", None) or getattr(impl, "layer_name", None) or id(impl),
+            "block_size": block_size,
+            "decisions": dict(state.decisions),
+            "resident": dict(state.resident),
+            "migrating": list(state.migrating),
+            "converted": list(conversion["converted_ids"]),
+            "migration_tokens": conversion["tokens"],
+            "migration_bytes": conversion["bytes"],
+            "native_request_ids": list(state.native_ids),
+            "legacy_request_ids": list(state.legacy_ids),
+            "native_fia_calls": native_fia_calls,
+            "legacy_fia_calls": legacy_fia_calls,
+            "fallback_reasons": list(state.fallback_reasons),
+            "reasons": dict(state.decision_reasons),
+        }
+    )
+
+
+def _forward_legacy_subset(
+    impl,
+    step,
+    query,
+    key,
+    value,
+    caches,
+    metadata,
+    output,
+    block_size: int,
+    plan_key,
+    request_rows: tuple[int, ...] | None,
+    *,
+    allow_fused: bool,
+    converted_hint: bool = False,
+) -> int:
     if (
-        step.fuse_decode_kv
+        allow_fused
+        and step.fuse_decode_kv
         and step.packed is None
         and len(step.decode_request_ids) == len(step.request_ids)
         and _fused_decode_layout(key, value, caches, metadata)
@@ -1563,18 +2127,26 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
             if step.executed_formats is not None:
                 step.fused_kv_write_layers += int(step.fuse_decode_kv_write)
             _record_attention(step, fused.precisions, 1, fused=True)
-            return output
-    if plan_key not in step.plans:
-        plans = _make_plan(step, metadata, block_size)
-        step.plans[plan_key] = plans
+            return 1
+
+    cache_key = (plan_key, request_rows)
+    if cache_key not in step.plans:
+        plans = _make_plan(step, metadata, block_size, request_rows)
+        step.plans[cache_key] = plans
+        selected_ids = (
+            step.request_ids
+            if request_rows is None
+            else tuple(step.request_ids[row] for row in request_rows)
+        )
+        decode_ids = set(step.decode_request_ids)
         if (
             step.optimize_decode
             and plans
-            and len(step.decode_request_ids) == len(step.request_ids)
+            and all(request_id in decode_ids for request_id in selected_ids)
             and all(plan.query_ends[-1] == len(plan.query_ends) for plan in plans)
         ):
-            step.decode_plans[plan_key] = _make_decode_plan(plans)
-    plans = step.plans[plan_key]
+            step.decode_plans[cache_key] = _make_decode_plan(plans)
+    plans = step.plans[cache_key]
     packed_conversions = step.packed.conversions if step.packed is not None else None
     if packed_conversions is not None:
         units, offsets = packed_conversions
@@ -1582,7 +2154,7 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         for cache in caches:
             write_packed_quantized(cache, target, offsets, read_packed_bf16(cache, units, offsets), "int8")
     read_write = _read_write_fixed if step.packed is None else _read_write_packed
-    if (decode := step.decode_plans.get(plan_key)) is not None:
+    if (decode := step.decode_plans.get(cache_key)) is not None:
         _run_decode(impl, query, key, value, caches, plans, decode, output, read_write)
         fia_calls = 1
     else:
@@ -1593,10 +2165,100 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
             result = _attention(impl, q, keys, values, plan.query_ends, plan.kv_ends, metadata.attn_mask)
             output.index_copy_(0, rows, result)
         fia_calls = len(plans)
-    converted = packed_conversions is not None or (
+    converted = converted_hint or packed_conversions is not None or (
         step.packed is None and any(plan.convert_rows.numel() for plan in plans)
     )
     _record_attention(step, (plan.precision for plan in plans), fia_calls, converted=converted)
+    return fia_calls
+
+
+def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
+    """Run mixed attention with the cache path supported by the current batch."""
+    if key is None or value is None or len(kv_cache) != 2 or not metadata.causal:
+        raise ValueError("Mixed KV requires causal attention with dedicated K and V.")
+    caches = tuple(kv_cache)
+    if step.packed is None and impl.use_bnsd_kv_cache:
+        caches = tuple(cache.transpose(1, 2) for cache in caches)
+    if any(cache.ndim != 4 or cache.stride(-1) != 1 for cache in caches):
+        raise ValueError("Mixed KV requires four-dimensional ND cache tensors.")
+    block_size = caches[0].shape[1]
+    plan_key = (id(metadata), block_size)
+    state: NativeC8StepState | None = None
+    conversion = {"converted_ids": (), "tokens": 0, "bytes": 0}
+    native_fia_before = step.native_c8_native_fia_calls
+    legacy_fia_before = step.native_c8_legacy_fia_calls
+    total_requests = len(step.request_ids)
+    try:
+        state, conversion = _native_c8_prepare_layer(
+            impl, step, key, value, caches, metadata, block_size
+        )
+        step.native_c8_total_request_layers += total_requests
+        native_rows = state.native_rows
+        legacy_rows = state.legacy_rows
+        if native_rows:
+            request_rows_arg = None if native_rows == tuple(range(total_requests)) else native_rows
+            native_result = _forward_native_c8(
+                impl,
+                step,
+                query,
+                key,
+                value,
+                caches,
+                metadata,
+                output,
+                plan_key,
+                block_size,
+                request_rows=request_rows_arg,
+                count_layer=not bool(legacy_rows),
+            )
+            if native_result is None:
+                raise NativeC8LayoutError("Native INT8 dispatch failed after layout freeze.")
+            step.native_c8_direct_request_layers += len(native_rows)
+        if legacy_rows:
+            subset = None if (len(legacy_rows) == total_requests and not native_rows) else legacy_rows
+            legacy_fia = _forward_legacy_subset(
+                impl,
+                step,
+                query,
+                key,
+                value,
+                caches,
+                metadata,
+                output,
+                block_size,
+                plan_key,
+                subset,
+                allow_fused=subset is None,
+                converted_hint=conversion["tokens"] > 0,
+            )
+            step.native_c8_legacy_fia_calls += legacy_fia
+        if native_rows and legacy_rows:
+            step.native_c8_mixed_layers += 1
+        elif not native_rows and not legacy_rows:
+            raise NativeC8LayoutError("Mixed KV step has no attention requests.")
+        step.native_c8_fast = bool(native_rows and not legacy_rows)
+    except Exception:
+        step.fail_native_layouts()
+        if state is not None:
+            _native_c8_record_layer_event(
+                step,
+                impl,
+                state,
+                conversion,
+                step.native_c8_native_fia_calls - native_fia_before,
+                step.native_c8_legacy_fia_calls - legacy_fia_before,
+                block_size,
+            )
+        raise
+    _native_c8_record_layer_event(
+        step,
+        impl,
+        state,
+        conversion,
+        step.native_c8_native_fia_calls - native_fia_before,
+        step.native_c8_legacy_fia_calls - legacy_fia_before,
+        block_size,
+    )
     return output
 
 
