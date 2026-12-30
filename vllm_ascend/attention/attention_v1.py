@@ -695,6 +695,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         super().process_weights_after_loading(act_dtype)
+        if self.mixed_kv_enabled:
+            from vllm_ascend.attention.mixed_kv import warmup_native_c8_kernel
+
+            warmup_native_c8_kernel(self.num_kv_heads, self.head_size)
 
     def _get_fia_mask_params(
         self, attn_metadata: AscendMetadata, device: torch.device
