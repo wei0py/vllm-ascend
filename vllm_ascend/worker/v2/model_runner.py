@@ -188,6 +188,9 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         self._mixed_kv_forward_id = 0
+        self._mixed_kv_pending_graph_reason: str | None = None
+        self._mixed_kv_graph_replays = 0
+        self._mixed_kv_graph_fallbacks = 0
         self._packed_kv_addresses: torch.Tensor | None = None
         self._packed_kv_attention_group_id: int | None = None
         model_config = getattr(vllm_config, "model_config", None)
@@ -917,6 +920,23 @@ class NPUModelRunner(GPUModelRunner):
                     if (step.uses_quantized_kv or step.packed is not None) and not step.attention_layers:
                         raise RuntimeError("The configured backend did not execute mixed KV attention.")
                     self._mixed_kv_forward_id += 1
+                    expected_attention_layers = sum(
+                        len(group.layer_names)
+                        for group in self.kv_cache_config.kv_cache_groups
+                        if group.manager_cls is FullAttentionManager
+                    )
+                    if step.graph_replayed:
+                        self._mixed_kv_graph_replays = getattr(self, "_mixed_kv_graph_replays", 0) + 1
+                        # A replayed graph does not execute the Python attention
+                        # forward, so record the captured BF16 full-attention layers.
+                        if step.attention_layers == 0 and expected_attention_layers:
+                            step.attention_layers = expected_attention_layers
+                            if step.executed_formats is not None:
+                                step.executed_formats.setdefault("bf16", expected_attention_layers)
+                            if step.fia_calls == 0:
+                                step.fia_calls = expected_attention_layers
+                    else:
+                        self._mixed_kv_graph_fallbacks = getattr(self, "_mixed_kv_graph_fallbacks", 0) + 1
                     if self.ascend_config.mixed_kv_cache_config.trace:
                         logger.info(
                             "mixed_kv_forward %s",
@@ -927,13 +947,13 @@ class NPUModelRunner(GPUModelRunner):
                                     "decode": step.decode_request_ids,
                                     "formats": step.formats,
                                     "attention_layers": step.attention_layers,
-                                    "expected_attention_layers": sum(
-                                        len(group.layer_names)
-                                        for group in self.kv_cache_config.kv_cache_groups
-                                        if group.manager_cls is FullAttentionManager
-                                    ),
+                                    "expected_attention_layers": expected_attention_layers,
                                     "executed_formats": step.executed_formats,
                                     "fia_calls": step.fia_calls,
+                                    "graph_replayed": step.graph_replayed,
+                                    "graph_fallback_reason": step.graph_fallback_reason,
+                                    "graph_replays": getattr(self, "_mixed_kv_graph_replays", 0),
+                                    "graph_fallbacks": getattr(self, "_mixed_kv_graph_fallbacks", 0),
                                     "fused_kv_layers": step.fused_kv_layers,
                                     "fused_kv_write_layers": step.fused_kv_write_layers,
                                     "fused_kv_int8_wide_layers": step.fused_kv_int8_wide_layers,
@@ -1076,8 +1096,68 @@ class NPUModelRunner(GPUModelRunner):
         ):
             super().update_requests(scheduler_output)
 
+    def _mixed_kv_graph_fallback_reason(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_state: BatchReqState,
+    ) -> str | None:
+        """Return why a MixedKV batch cannot replay a graph, or None if eligible."""
+        mixed = self.ascend_config.mixed_kv_cache_config
+        if not mixed.enabled:
+            return "mixed_kv_disabled"
+        if not mixed.graph_decode:
+            return "graph_decode_disabled"
+        if mixed.packed_pages or scheduler_output.kv_cache_packed_metadata is not None:
+            return "packed_pages"
+        formats = scheduler_output.kv_cache_request_formats
+        if formats is None:
+            return "missing_formats"
+        req_ids = batch_state.req_ids
+        if not req_ids:
+            return "empty_batch"
+        if batch_state.has_prefill:
+            return "prefill"
+        if len(req_ids) > 16:
+            return "request_count_exceeds_c16"
+        if batch_state.num_tokens != len(req_ids) or any(
+            int(tokens) != 1 for tokens in batch_state.num_scheduled_tokens
+        ):
+            return "non_single_token_decode"
+        for req_id in req_ids:
+            decision = formats.get(req_id)
+            if decision is None:
+                return "missing_format"
+            precision, convert = decision
+            if convert:
+                return "resident_conversion"
+            if precision != "bf16":
+                return "mixed_formats"
+        return None
+
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        if not dummy_run and batch_state is not None:
+            mixed = getattr(self.ascend_config, "mixed_kv_cache_config", None)
+            if mixed is not None and mixed.enabled and mixed.graph_decode:
+                reason = self._mixed_kv_graph_fallback_reason(scheduler_output, batch_state)
+                self._mixed_kv_pending_graph_reason = reason
+                if reason is not None and batch_state.decode_graph_eligible:
+                    # Decide before graph selection so unsupported MixedKV
+                    # batches dispatch to eager instead of a matching graph.
+                    batch_state = batch_state._replace(decode_graph_eligible=False)
+                    max_query_len = int(batch_state.num_scheduled_tokens.max())
+                    uniform_token_count = get_uniform_decode_token_count(
+                        len(batch_state.req_ids),
+                        batch_state.num_tokens,
+                        max_query_len,
+                        False,
+                    )
+            else:
+                self._mixed_kv_pending_graph_reason = (
+                    "graph_decode_disabled"
+                    if mixed is not None and mixed.enabled
+                    else "mixed_kv_disabled"
+                )
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 
@@ -1458,25 +1538,45 @@ class NPUModelRunner(GPUModelRunner):
         batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
         if self.ascend_config.mixed_kv_cache_config.enabled:
             formats = scheduler_output.kv_cache_request_formats
-            if formats is None:
-                raise RuntimeError("The scheduler did not dispatch KV format decisions for this batch.")
             req_ids = tuple(batch.req_ids)
+            if formats is None:
+                if req_ids and all(
+                    request_id.startswith(("_warmup_", "_context_warmup_", "_v2_mixed_warmup"))
+                    for request_id in req_ids
+                ):
+                    # vLLM V2 kernel-warmup builds synthetic SchedulerOutputs
+                    # outside the MixedKV scheduler. They are always BF16 eager.
+                    formats = dict.fromkeys(req_ids, ("bf16", False))
+                else:
+                    raise RuntimeError("The scheduler did not dispatch KV format decisions for this batch.")
             decode_ids = tuple(
                 request_id
                 for request_id, is_prefill in zip(req_ids, batch.is_prefilling_np, strict=True)
                 if not is_prefill
             )
+            mixed = self.ascend_config.mixed_kv_cache_config
+            pending_reason = getattr(self, "_mixed_kv_pending_graph_reason", None)
+            if not mixed.graph_decode:
+                graph_replayed, graph_fallback_reason = False, "graph_decode_disabled"
+            elif pending_reason is not None:
+                graph_replayed, graph_fallback_reason = False, pending_reason
+            elif batch_desc.cg_mode == CUDAGraphMode.FULL:
+                graph_replayed, graph_fallback_reason = True, None
+            else:
+                graph_replayed, graph_fallback_reason = False, "shape_mismatch"
             step = MixedKVStep(
                 req_ids,
                 formats,
                 decode_ids,
-                executed_formats={} if self.ascend_config.mixed_kv_cache_config.trace else None,
-                optimize_decode=self.ascend_config.mixed_kv_cache_config.optimize_decode,
-                fuse_decode_kv=self.ascend_config.mixed_kv_cache_config.fuse_decode_kv,
-                fuse_decode_kv_write=self.ascend_config.mixed_kv_cache_config.fuse_decode_kv_write,
-                fuse_decode_int8_wide=self.ascend_config.mixed_kv_cache_config.fuse_decode_int8_wide,
-                verify_fused_decode_kv=self.ascend_config.mixed_kv_cache_config.verify_fused_decode_kv,
-                paged_qdq=self.ascend_config.mixed_kv_cache_config.paged_qdq,
+                executed_formats={} if mixed.trace else None,
+                optimize_decode=mixed.optimize_decode,
+                fuse_decode_kv=mixed.fuse_decode_kv,
+                fuse_decode_kv_write=mixed.fuse_decode_kv_write,
+                fuse_decode_int8_wide=mixed.fuse_decode_int8_wide,
+                verify_fused_decode_kv=mixed.verify_fused_decode_kv,
+                paged_qdq=mixed.paged_qdq,
+                graph_replayed=graph_replayed,
+                graph_fallback_reason=graph_fallback_reason,
             )
             if self._packed_kv_addresses is not None:
                 packed_meta = scheduler_output.kv_cache_packed_metadata

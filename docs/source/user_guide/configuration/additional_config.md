@@ -104,6 +104,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |
+| `graph_decode` | `false` | Opt in to ACL Graph replay for fixed-page pure-BF16 single-token decode batches of at most 16 requests. Relaxes the `--enforce-eager` requirement; prefill, mixed formats, resident conversion, packed pages and shape mismatches still fall back to eager. Requires `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` to capture decode graphs. |
 
 ```bash
 vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \
@@ -123,7 +124,10 @@ KV into temporary BF16 tensors for FIA.
 With `optimize_decode=true`, fixed and packed pages share the fused decode
 dispatch. Verify all three formats and a single FIA call per layer with
 `mixed_kv_smoke.py --mode int4 --optimize-decode`. The worker trace reports the
-mixed path's call count in `fia_calls`. For packed INT4 capacity, add
+mixed path's call count in `fia_calls`. With `trace=true`, each
+`mixed_kv_forward` record also reports `graph_replayed` and
+`graph_fallback_reason` (plus cumulative `graph_replays` and `graph_fallbacks`)
+so pure-BF16 graph hits can be distinguished from eager fallbacks. For packed INT4 capacity, add
 `--packed --packed-int4 --check-capacity` and set `--capacity-block-size` to
 the effective attention page size. Measure throughput with `trace=false`.
 
