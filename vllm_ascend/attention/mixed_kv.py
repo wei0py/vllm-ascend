@@ -99,6 +99,8 @@ class MixedKVStep:
     paged_qdq_plans: dict[tuple[int, int], PagedQDQPlan] = field(default_factory=dict)
     paged_qdq_layers: int = 0
     fused_qdq_layers: int = 0
+    graph_replayed: bool = False
+    graph_fallback_reason: str | None = None
 
     @cached_property
     def uses_quantized_kv(self) -> bool:

@@ -147,10 +147,11 @@ def configure_mixed_kv(config, ascend_config) -> None:
     scheduler = config.scheduler_config
     cache = config.cache_config
     model = config.model_config
+    mixed = ascend_config.mixed_kv_cache_config
     requirements = {
         "Ascend 910B/910C": get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3),
         "--dtype bfloat16 --kv-cache-dtype auto": model.dtype == torch.bfloat16 and cache.cache_dtype == "auto",
-        "--enforce-eager": model.enforce_eager,
+        **({} if mixed.graph_decode else {"--enforce-eager": model.enforce_eager}),
         "--no-async-scheduling": scheduler.async_scheduling is False,
         "--no-enable-prefix-caching": not cache.enable_prefix_caching,
         "standard scheduler": scheduler.scheduler_cls
@@ -182,7 +183,6 @@ def configure_mixed_kv(config, ascend_config) -> None:
     if missing := [name for name, passed in requirements.items() if not passed]:
         raise ValueError("Mixed KV configuration requires " + ", ".join(missing) + ".")
 
-    mixed = ascend_config.mixed_kv_cache_config
     if mixed.packed_int4 and not mixed.packed_pages:
         raise ValueError("packed_int4 requires packed_pages.")
     if mixed.packed_pages and (
@@ -196,4 +196,5 @@ def configure_mixed_kv(config, ascend_config) -> None:
     additional["enabled"] = True
     additional["packed_pages"] = mixed.packed_pages
     additional["packed_int4"] = mixed.packed_int4
+    additional["graph_decode"] = mixed.graph_decode
     scheduler.scheduler_cls = "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler"

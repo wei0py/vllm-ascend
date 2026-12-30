@@ -677,6 +677,9 @@ class MixedKVCacheConfig:
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
     min_downshift_tokens: int = Field(default=1024, ge=1)
     trace: bool = False
+    # Opt-in ACL Graph replay for eligible fixed-page pure-BF16 decode batches.
+    # Disabled by default; any unsupported batch falls back to eager mixed KV.
+    graph_decode: bool = False
 
     @model_validator(mode="after")
     def _validate_decode_paths(self):
