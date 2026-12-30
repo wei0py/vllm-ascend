@@ -20,6 +20,8 @@ def make_llm(args, split_mixed_layout: bool):
         "trace": args.trace,
         "native_int8_decode": True,
         "split_mixed_layout": split_mixed_layout,
+        "fuse_decode_kv_write": False,
+        "verify_fused_decode_kv": args.verify_fused_decode_kv,
         "downshift_watermark": 0.0,
         "min_downshift_tokens": 1,
     }
@@ -50,6 +52,7 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=17408)
     parser.add_argument("--memory-utilization", type=float, default=0.5)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--verify-fused-decode-kv", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.calibration_file and not Path(args.calibration_file).is_file():
@@ -147,6 +150,27 @@ def main() -> None:
     got = run()["mixed2-bf16"]
     assert got == base_bf16, (got, base_bf16)
     results["mixed_bf16_equality"] = got
+
+    # Non-contiguous native/legacy rows and mixed precision ordering.
+    base_i350 = baseline(350, "int8", 8)
+    base_b420 = baseline(420, "bf16", 8)
+    base_i500 = baseline(500, "int8", 8)
+    base_b300 = base_bf16
+    add("nc-int8-a", 350, "int8", 8)
+    add("nc-bf16-a", 420, "bf16", 8)
+    add("nc-int8-b", 500, "int8", 8)
+    add("nc-bf16-b", 300, "bf16", 8)
+    finished = run()
+    assert finished["nc-int8-a"] == base_i350
+    assert finished["nc-int8-b"] == base_i500
+    assert finished["nc-bf16-a"] == base_b420
+    assert finished["nc-bf16-b"] == base_b300
+    results["noncontiguous_reordered"] = {
+        "nc-int8-a": finished["nc-int8-a"],
+        "nc-bf16-a": finished["nc-bf16-a"],
+        "nc-int8-b": finished["nc-int8-b"],
+        "nc-bf16-b": finished["nc-bf16-b"],
+    }
 
     if args.output:
         args.output.write_text(json.dumps(results, indent=2) + "\n")

@@ -51,11 +51,13 @@ def probe(args):
                 "trace": True,
                 "packed_pages": args.packed,
                 "packed_int4": args.packed_int4,
-                "optimize_decode": args.optimize_decode,
-                "fuse_decode_kv": args.fuse_decode_kv,
+                "optimize_decode": args.optimize_decode or args.split_mixed_layout,
+                "fuse_decode_kv": args.fuse_decode_kv or args.split_mixed_layout,
                 "split_mixed_layout": args.split_mixed_layout,
+                "native_int8_decode": args.native_int8_decode or args.split_mixed_layout,
+                "native_int8_calibration_file": args.native_int8_calibration_file,
                 "fuse_decode_kv_write": args.fuse_decode_kv_write,
-                "verify_fused_decode_kv": args.fuse_decode_kv,
+                "verify_fused_decode_kv": args.fuse_decode_kv or args.split_mixed_layout,
                 "paged_qdq": args.paged_qdq,
                 "downshift_watermark": 0.0,
                 "min_downshift_tokens": 1,
@@ -231,14 +233,18 @@ def verify(
                             f"Expected {expected_fia} FIA calls in forward {forward_id}, got {record.get('fia_calls')}"
                         )
                     if split_mixed_layout:
+                        if record.get("native_c8_layers") != expected:
+                            raise SystemExit(f"Expected native INT8 in every layer of forward {forward_id}")
                         if record.get("native_c8_decode_layers") != expected:
                             raise SystemExit(f"Expected native INT8 decode in every layer of forward {forward_id}")
                         if record.get("native_c8_history_gathers") != 0:
                             raise SystemExit(f"Expected no native INT8 history gather in forward {forward_id}")
+                        if record.get("native_c8_migration_bytes") != 0:
+                            raise SystemExit(f"Expected no native INT8 migration in forward {forward_id}")
                         if record.get("native_c8_direct_coverage") != 0.5:
                             raise SystemExit(f"Expected 50% direct request coverage in forward {forward_id}")
                     optimized_steps.append(forward_id)
-                    if fuse_decode_kv and not planned_conversion and not split_mixed_layout:
+                    if fuse_decode_kv and not planned_conversion:
                         if record.get("fused_kv_layers") != expected:
                             raise SystemExit(f"Expected fused KV preparation in every layer of forward {forward_id}")
                         if fuse_decode_kv_write and record.get("fused_kv_write_layers") != expected:
@@ -272,7 +278,10 @@ def verify(
     if conversions:
         print(f"Verified resident conversions: {', '.join(conversions)}")
     if optimized_steps:
-        print(f"Verified one FIA call per layer: {', '.join(optimized_steps)}")
+        if split_mixed_layout:
+            print(f"Verified split decode FIA and fused legacy layers: {', '.join(optimized_steps)}")
+        else:
+            print(f"Verified one FIA call per layer: {', '.join(optimized_steps)}")
     if fused_steps:
         print(f"Verified fused K/V against the reference before FIA in every layer: {', '.join(fused_steps)}")
     if paged_qdq_steps:
@@ -297,6 +306,15 @@ def main():
         help="Verify A2 split decode: native INT8 plus legacy rows in the same batch",
     )
     parser.add_argument(
+        "--native-int8-decode",
+        action="store_true",
+        help="Enable native INT8 ND decode in the offline probe",
+    )
+    parser.add_argument(
+        "--native-int8-calibration-file",
+        help="Frozen calibration JSON passed to the offline native INT8 probe",
+    )
+    parser.add_argument(
         "--fuse-decode-kv", action="store_true", help="Verify fused KV preparation for fixed-page mixed decode"
     )
     parser.add_argument("--fuse-decode-kv-write", action="store_true", help="Verify fused current KV cache writes")
@@ -316,6 +334,14 @@ def main():
         parser.error("--fuse-decode-kv requires --optimize-decode and fixed pages")
     if args.fuse_decode_kv_write and not args.fuse_decode_kv:
         parser.error("--fuse-decode-kv-write requires --fuse-decode-kv")
+    if args.split_mixed_layout:
+        if args.paged_qdq:
+            parser.error("--split-mixed-layout requires fixed pages without paged-qdq")
+        args.native_int8_decode = True
+        args.optimize_decode = True
+        args.fuse_decode_kv = True
+    if args.native_int8_calibration_file and not args.native_int8_decode:
+        parser.error("--native-int8-calibration-file requires --native-int8-decode")
     if args.paged_qdq and (args.packed or args.optimize_decode or args.fuse_decode_kv):
         parser.error("--paged-qdq requires fixed pages and the other decode options off")
     if args.capacity_block_size < 128 or args.capacity_block_size % 128:

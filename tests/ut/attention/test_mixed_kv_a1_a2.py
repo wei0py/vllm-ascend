@@ -1148,3 +1148,200 @@ def test_a2_split_uses_fused_legacy_subset(fake_npu, model_dir):
     assert torch.allclose(out[:1], expected_bf16, atol=1e-2, rtol=1e-2)
     assert torch.allclose(out[1:], expected_native, atol=1e-2, rtol=1e-2)
     step.commit_native_layouts()
+
+
+def _load_smoke_module():
+    import importlib.util
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "e2e/nightly/single_node/model_runner_v2/mixed_kv_smoke.py"
+    )
+    spec = importlib.util.spec_from_file_location("mixed_kv_smoke_test_module", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_split_smoke_verify_requires_fused_and_native_layers(tmp_path):
+    smoke = _load_smoke_module()
+    record = {
+        "id": 1,
+        "formats": {"b": ["bf16", False], "i": ["int8", False]},
+        "requests": ["b", "i"],
+        "decode": ["b", "i"],
+        "attention_layers": 8,
+        "expected_attention_layers": 8,
+        "executed_formats": {"bf16": 8, "int8": 8},
+        "converted_layers": 0,
+        "fia_calls": 16,
+        "native_c8_layers": 8,
+        "native_c8_decode_layers": 8,
+        "fused_kv_layers": 8,
+        "verified_fused_kv_layers": 8,
+        "native_c8_history_gathers": 0,
+        "native_c8_migration_bytes": 0,
+        "native_c8_direct_coverage": 0.5,
+    }
+    log = tmp_path / "trace.log"
+    log.write_text("mixed_kv_forward " + json.dumps(record) + "\n")
+    smoke.verify(
+        str(log),
+        "int8",
+        optimize_decode=True,
+        fuse_decode_kv=True,
+        split_mixed_layout=True,
+    )
+    for field in ("fused_kv_layers", "verified_fused_kv_layers", "native_c8_decode_layers"):
+        bad = dict(record, **{field: 7})
+        log.write_text("mixed_kv_forward " + json.dumps(bad) + "\n")
+        with pytest.raises(SystemExit):
+            smoke.verify(
+                str(log),
+                "int8",
+                optimize_decode=True,
+                fuse_decode_kv=True,
+                split_mixed_layout=True,
+            )
+    bad = dict(record, native_c8_history_gathers=1)
+    log.write_text("mixed_kv_forward " + json.dumps(bad) + "\n")
+    with pytest.raises(SystemExit):
+        smoke.verify(
+            str(log),
+            "int8",
+            optimize_decode=True,
+            fuse_decode_kv=True,
+            split_mixed_layout=True,
+        )
+
+
+def test_a2_split_fused_legacy_subset_noncontiguous_and_reordered(fake_npu, model_dir):
+    from unittest.mock import patch
+
+    impl = make_impl(model_dir, split=True, layer_name="layer0")
+    registry = NativeC8Layouts()
+    torch.manual_seed(23)
+    native_hist_k = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    native_hist_v = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    _, caches, _, _, _, _ = _native_prefill(
+        impl, registry, 2, 0, keys=native_hist_k, values=native_hist_v
+    )
+    registry.commit("legacy_i8", "legacy")
+    registry.commit("bf16", "legacy")
+    # Row 0: resident legacy INT8 at page 4. Row 2: resident BF16 at page 8.
+    i8_hist_k = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    i8_hist_v = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    bf_hist_k = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    bf_hist_v = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    write_quantized(caches[0], torch.tensor([4, 4]), torch.tensor([0, 1]), i8_hist_k, "int8")
+    write_quantized(caches[1], torch.tensor([4, 4]), torch.tensor([0, 1]), i8_hist_v, "int8")
+    caches[0][8, :2] = bf_hist_k
+    caches[1][8, :2] = bf_hist_v
+
+    query = torch.randn(3, HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    cur_k = torch.randn(3, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    cur_v = torch.randn(3, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    metadata = make_metadata(
+        [[4], [0], [8]],
+        [3, 3, 3],
+        [1, 1, 1],
+        [4 * BLOCK_SIZE + 2, 2, 8 * BLOCK_SIZE + 2],
+    )
+    step = MixedKVStep(
+        ("legacy_i8", "native", "bf16"),
+        {
+            "legacy_i8": ("int8", False),
+            "native": ("int8", False),
+            "bf16": ("bf16", False),
+        },
+        ("legacy_i8", "native", "bf16"),
+        executed_formats={},
+        optimize_decode=True,
+        fuse_decode_kv=True,
+        fuse_decode_kv_write=False,
+        verify_fused_decode_kv=True,
+        layout_registry=registry,
+    )
+    seen_tables = []
+    seen_orders = []
+
+    def gather(caches_arg, _views, table, descriptors, total, *, current_kv=None, slots=None):
+        assert current_kv is None and slots is None
+        seen_tables.append(table.tolist())
+        tile_list = descriptors.tolist()
+        seen_orders.append([row[0] for row in tile_list])
+        outputs = []
+        for cache in caches_arg:
+            parts = []
+            for request, start, length, _dest, code, _current in tile_list:
+                pos = torch.arange(start, start + length)
+                pages = table[request, pos // BLOCK_SIZE].long()
+                offsets = pos % BLOCK_SIZE
+                if code == 0:
+                    parts.append(cache[pages, offsets])
+                else:
+                    assert code == 1
+                    parts.append(read_quantized(cache, pages, offsets, "int8"))
+            outputs.append(torch.cat(parts))
+        return outputs
+
+    class _FakeTriton(SimpleNamespace):
+        def gather_decode_kv(self, *args, **kwargs):
+            return gather(*args, **kwargs)
+
+    fake_triton = _FakeTriton(READ_TILE=16)
+    with (
+        patch.dict("sys.modules", {"vllm_ascend.ops.triton.mixed_kv_decode": fake_triton}),
+        patch.object(mixed_kv, "_fused_decode_layout", return_value=True),
+    ):
+        out = torch.zeros_like(query)
+        mixed_kv.forward_mixed_kv(impl, step, query, cur_k, cur_v, caches, metadata, out)
+
+    assert step.native_c8_layers == 1
+    assert step.native_c8_decode_layers == 1
+    assert step.native_c8_legacy_fia_calls == 1
+    assert step.fia_calls == 2
+    assert step.fused_kv_layers == 1
+    assert step.verified_fused_kv_layers == 1
+    assert step.native_c8_direct_coverage == 1 / 3
+    # Legacy subset only sees local rows [legacy_i8 -> table 0 (page 4), bf16 -> table 1 (page 8)],
+    # and BF16 is visited before INT8 in the fused plan.
+    assert len(seen_tables) == 1 and len(seen_tables[0]) == 2
+    assert sorted(row[0] for row in seen_tables[0]) == [4, 8]
+    # Local row 1 is BF16 (page 8) and row 0 is legacy INT8 (page 4); fused order is BF16 then INT8.
+    assert seen_orders == [[1, 0]]
+    # BF16 row writes row 2 / page 8; legacy INT8 row writes row 0 / page 4.
+    assert torch.equal(caches[0][8, 2], cur_k[2])
+    assert torch.equal(caches[1][8, 2], cur_v[2])
+    expected_i8_k = quantized_roundtrip(torch.cat([i8_hist_k, cur_k[:1]]))
+    expected_i8_v = quantized_roundtrip(torch.cat([i8_hist_v, cur_v[:1]]))
+    assert torch.equal(
+        read_quantized(caches[0], torch.tensor([4, 4, 4]), torch.tensor([0, 1, 2]), "int8"),
+        expected_i8_k,
+    )
+    assert torch.equal(
+        read_quantized(caches[1], torch.tensor([4, 4, 4]), torch.tensor([0, 1, 2]), "int8"),
+        expected_i8_v,
+    )
+    # Native request wrote only its sidecar; its legacy row page 0 offset 2 stays untouched.
+    assert torch.all(caches[0][0, 2] == -9)
+    bf_ref = dense_attention(
+        query[2:],
+        torch.cat([bf_hist_k, cur_k[2:]]),
+        torch.cat([bf_hist_v, cur_v[2:]]),
+        [1],
+        [3],
+        impl.scale,
+    )
+    i8_ref = dense_attention(query[:1], expected_i8_k, expected_i8_v, [1], [3], impl.scale)
+    scal = impl._native_c8_scales
+    raw_k = impl._native_c8_pages_cache[0].reshape(-1, KV_HEADS * HEAD_SIZE)
+    raw_v = impl._native_c8_pages_cache[1].reshape(-1, KV_HEADS * HEAD_SIZE)
+    native_k = (raw_k[:3].float() * scal.k_scale.reshape(-1).float()).reshape(3, KV_HEADS, HEAD_SIZE).to(torch.bfloat16)
+    native_v = (raw_v[:3].float() * scal.v_scale.reshape(-1).float()).reshape(3, KV_HEADS, HEAD_SIZE).to(torch.bfloat16)
+    native_ref = dense_attention(query[1:2], native_k, native_v, [1], [3], impl.scale)
+    assert torch.allclose(out[0], i8_ref, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(out[1], native_ref, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(out[2], bf_ref, atol=1e-2, rtol=1e-2)
+    step.commit_native_layouts()
