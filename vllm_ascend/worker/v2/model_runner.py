@@ -20,6 +20,7 @@
 import inspect
 import json
 import logging
+import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -42,6 +43,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -77,7 +79,13 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
-from vllm_ascend.attention.mixed_kv import MixedKVStep, active_mixed_kv_step, prepare_packed_kv_step
+from vllm_ascend.attention.mixed_kv import (
+    MixedKVStep,
+    NativeC8LayoutError,
+    NativeC8Layouts,
+    active_mixed_kv_step,
+    prepare_packed_kv_step,
+)
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -193,6 +201,7 @@ class NPUModelRunner(GPUModelRunner):
         self._mixed_kv_graph_fallbacks = 0
         self._packed_kv_addresses: torch.Tensor | None = None
         self._packed_kv_attention_group_id: int | None = None
+        self._mixed_kv_layouts = NativeC8Layouts()
         model_config = getattr(vllm_config, "model_config", None)
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
         if self._is_diffusion_gemma:
@@ -640,6 +649,15 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
+            if (
+                self.ascend_config.mixed_kv_cache_config.enabled
+                and self.ascend_config.mixed_kv_cache_config.native_int8_decode
+            ):
+                from vllm_ascend.attention.mixed_kv import prewarm_native_c8_layers
+
+                prewarm_native_c8_layers(
+                    self.compilation_config.static_forward_context, self.max_num_reqs, self.max_num_tokens
+                )
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -896,6 +914,10 @@ class NPUModelRunner(GPUModelRunner):
             previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
             mixed_enabled = self.ascend_config.mixed_kv_cache_config.enabled
             mixed_token = active_mixed_kv_step.set(None) if mixed_enabled else None
+            step = None
+            native_layout_failure: NativeC8LayoutError | None = None
+            failed_request_ids: tuple[str, ...] = ()
+            forward_seconds = 0.0
             try:
                 if dummy_buffers is not None:
                     # Nested dummy forwards outside this path must not inherit a logical shape.
@@ -906,6 +928,7 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     else:
                         dummy_buffers.dummy_batch_shape = None
+                forward_started = time.perf_counter()
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -916,9 +939,20 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
-                if mixed_enabled and (step := active_mixed_kv_step.get()) is not None:
+                forward_seconds = time.perf_counter() - forward_started
+                if mixed_enabled:
+                    step = active_mixed_kv_step.get()
+                if mixed_enabled and step is not None:
                     if (step.uses_quantized_kv or step.packed is not None) and not step.attention_layers:
                         raise RuntimeError("The configured backend did not execute mixed KV attention.")
+                    step.commit_native_layouts()
+                    if self.ascend_config.mixed_kv_cache_config.native_int8_capture_file:
+                        from vllm_ascend.attention.mixed_kv import flush_native_c8_calibration
+
+                        try:
+                            flush_native_c8_calibration(self.vllm_config)
+                        except Exception:
+                            logger.warning("Failed to flush native INT8 calibration capture.", exc_info=True)
                     self._mixed_kv_forward_id += 1
                     expected_attention_layers = sum(
                         len(group.layer_names)
@@ -946,6 +980,7 @@ class NPUModelRunner(GPUModelRunner):
                                     "id": self._mixed_kv_forward_id,
                                     "tp_rank": tp_rank,
                                     "tp_world_size": tp_world_size,
+                                    "forward_seconds": round(forward_seconds, 6),
                                     "requests": step.request_ids,
                                     "decode": step.decode_request_ids,
                                     "formats": step.formats,
@@ -963,6 +998,21 @@ class NPUModelRunner(GPUModelRunner):
                                     "verified_fused_kv_layers": step.verified_fused_kv_layers,
                                     "paged_qdq_layers": step.paged_qdq_layers,
                                     "fused_qdq_layers": step.fused_qdq_layers,
+                                    "native_c8_layers": step.native_c8_layers,
+                                    "native_c8_decode_layers": step.native_c8_decode_layers,
+                                    "native_c8_history_gathers": step.native_c8_history_gathers,
+                                    "native_c8_migrated_layers": step.native_c8_migrated_layers,
+                                    "native_c8_migration_tokens": step.native_c8_migration_tokens,
+                                    "native_c8_migration_bytes": step.native_c8_migration_bytes,
+                                    "native_c8_direct_request_layers": step.native_c8_direct_request_layers,
+                                    "native_c8_total_request_layers": step.native_c8_total_request_layers,
+                                    "native_c8_direct_coverage": step.native_c8_direct_coverage,
+                                    "native_c8_native_fia_calls": step.native_c8_native_fia_calls,
+                                    "native_c8_legacy_fia_calls": step.native_c8_legacy_fia_calls,
+                                    "native_c8_extra_fia_calls": step.native_c8_extra_fia_calls,
+                                    "native_c8_mixed_layers": step.native_c8_mixed_layers,
+                                    "native_c8_fallback_reasons": step.native_c8_fallback_reasons,
+                                    "native_c8_layer_events": step.native_c8_layer_events,
                                     "converted_layers": step.converted_layers,
                                     "packed_used_units": step.packed.used_units if step.packed is not None else None,
                                     "packed_used_pages": (step.packed.used_pages if step.packed is not None else None),
@@ -988,7 +1038,23 @@ class NPUModelRunner(GPUModelRunner):
                             ),
                         )
                 forward_failed = False
+            except NativeC8LayoutError as exc:
+                if dummy_run or is_profile:
+                    raise
+                native_layout_failure = exc
+                failed_step = step if step is not None else active_mixed_kv_step.get()
+                if failed_step is not None:
+                    failed_step.fail_native_layouts()
+                    failed_request_ids = failed_step.native_failed_request_ids or failed_step.request_ids
             finally:
+                if mixed_enabled and forward_failed:
+                    failed_step = step if step is not None else active_mixed_kv_step.get()
+                    if failed_step is not None:
+                        failed_step.fail_native_layouts()
+                        if native_layout_failure is not None and not failed_request_ids:
+                            failed_request_ids = (
+                                failed_step.native_failed_request_ids or failed_step.request_ids
+                            )
                 if mixed_token is not None:
                     active_mixed_kv_step.reset(mixed_token)
                 if dummy_buffers is not None:
@@ -996,6 +1062,18 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+            if native_layout_failure is not None:
+                self.execute_model_state = None
+                logger.warning(
+                    "Mixed KV layout conversion failed; requesting recompute for %s: %s",
+                    failed_request_ids,
+                    native_layout_failure,
+                )
+                output = ModelRunnerOutput(
+                    req_ids=[],
+                    sampled_token_ids=[],
+                    kv_connector_output=KVConnectorOutput(failed_recving=set(failed_request_ids)),
+                )
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -1086,6 +1164,21 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+
+    def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if self.ascend_config.mixed_kv_cache_config.enabled:
+            removed = set(scheduler_output.finished_req_ids or ())
+            if scheduler_output.preempted_req_ids:
+                removed.update(scheduler_output.preempted_req_ids)
+            for request_id in removed:
+                self._mixed_kv_layouts.clear(request_id)
+        super().finish_requests(scheduler_output)
+
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if self.ascend_config.mixed_kv_cache_config.enabled:
+            for new_request in scheduler_output.scheduled_new_reqs:
+                self._mixed_kv_layouts.register_new(new_request.req_id)
+        super().add_requests(scheduler_output)
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
@@ -1600,6 +1693,12 @@ class NPUModelRunner(GPUModelRunner):
                     paged_qdq=mixed.paged_qdq,
                     graph_replayed=graph_replayed,
                     graph_fallback_reason=graph_fallback_reason,
+                    layout_registry=self._mixed_kv_layouts,
+                    expected_attention_layers=sum(
+                        len(group.layer_names)
+                        for group in self.kv_cache_config.kv_cache_groups
+                        if group.manager_cls is FullAttentionManager
+                    ),
                 )
                 if packed_step:
                     packed_meta = scheduler_output.kv_cache_packed_metadata
