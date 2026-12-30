@@ -110,6 +110,22 @@ class NativeC8Plan:
     paged_prefill: NativeC8PrefillPlan | None = None
     request_rows: tuple[int, ...] = ()
     request_ids: tuple[str, ...] = ()
+    bf16_write_slots: torch.Tensor | None = None
+    bf16_write_slots_i32: torch.Tensor | None = None
+    int8_block_table: torch.Tensor | None = None
+    bf16_block_table: torch.Tensor | None = None
+
+
+@dataclass
+class SharedPageStep:
+    int8_map: torch.Tensor
+    bf16_map: torch.Tensor
+    subpages: int
+    kernel_block_size: int
+    manager_block_size: int
+    used_units: int = 0
+    capacity_units: int = 0
+    update_count: int = 0
 
 
 @dataclass
@@ -228,10 +244,11 @@ class MixedKVStep:
     native_c8_fallback_reasons: dict[str, int] = field(default_factory=dict)
     native_c8_layer_events: list[dict] = field(default_factory=list)
     native_failed_request_ids: tuple[str, ...] = ()
+    shared_pages: SharedPageStep | None = None
 
     @cached_property
     def uses_quantized_kv(self) -> bool:
-        return any(precision != "bf16" for precision, _ in self.formats.values())
+        return self.shared_pages is not None or any(precision != "bf16" for precision, _ in self.formats.values())
 
     @property
     def native_c8_extra_fia_calls(self) -> int:
@@ -330,6 +347,72 @@ def _read_quantized_row(cache, pages, offsets, precision):
 
 def _indices(values: list[int] | list[tuple[int, ...]], like: torch.Tensor) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.long, device="cpu").to(like.device, non_blocking=True)
+
+
+def prepare_shared_page_step(
+    int8_map: torch.Tensor,
+    bf16_map: torch.Tensor,
+    metadata,
+    subpages: int,
+    kernel_block_size: int,
+    manager_block_size: int,
+) -> SharedPageStep:
+    updates = getattr(metadata, "page_updates", None) or {}
+    if updates:
+        block_ids = list(updates)
+        rows = list(updates.values())
+        if any(len(row) != 2 * subpages for row in rows):
+            raise RuntimeError(f"D1 shared page updates need {2 * subpages} entries per block.")
+        ids = torch.tensor(block_ids, dtype=torch.long, device="cpu").to(int8_map.device, non_blocking=True)
+        values = torch.tensor(rows, dtype=torch.int32, device="cpu").to(int8_map.device, non_blocking=True)
+        int8_map.index_copy_(0, ids, values[:, :subpages])
+        bf16_map.index_copy_(0, ids, values[:, subpages:])
+    return SharedPageStep(
+        int8_map=int8_map,
+        bf16_map=bf16_map,
+        subpages=subpages,
+        kernel_block_size=kernel_block_size,
+        manager_block_size=manager_block_size,
+        used_units=getattr(metadata, "used_units", 0),
+        capacity_units=getattr(metadata, "used_pages", 0),
+        update_count=len(updates),
+    )
+
+
+def _shared_page_lookup(step: MixedKVStep, pages: torch.Tensor, kind: str, *, bf16_fallback: bool = False):
+    shared = step.shared_pages
+    if shared is None:
+        return pages
+    logical = pages.long().clamp_min(0)
+    manager = logical // shared.subpages
+    subpage = logical % shared.subpages
+    int8_pages = shared.int8_map[manager, subpage].long()
+    if kind == "int8":
+        return int8_pages
+    bf16_pages = shared.bf16_map[manager, subpage].long()
+    if bf16_fallback:
+        zeros = torch.zeros_like(int8_pages)
+        return torch.where(bf16_pages >= 0, bf16_pages, torch.where(int8_pages >= 0, int8_pages // 2, zeros))
+    return bf16_pages
+
+
+def _shared_page_table(step: MixedKVStep, table: torch.Tensor, kind: str, *, bf16_fallback: bool = False):
+    mapped = _shared_page_lookup(step, table, kind, bf16_fallback=bf16_fallback)
+    return mapped.to(dtype=table.dtype)
+
+
+def _shared_page_slots(step: MixedKVStep, slots: torch.Tensor, kind: str, *, bf16_fallback: bool = False):
+    shared = step.shared_pages
+    if shared is None:
+        return slots
+    valid = slots >= 0
+    safe = torch.where(valid, slots, torch.zeros_like(slots)).long()
+    kernel_size = shared.kernel_block_size
+    logical_pages = safe // kernel_size
+    offsets = safe % kernel_size
+    mapped = _shared_page_lookup(step, logical_pages, kind, bf16_fallback=bf16_fallback)
+    physical = mapped * kernel_size + offsets
+    return torch.where(valid, physical, torch.full_like(physical, -1)).to(dtype=slots.dtype)
 
 
 def prepare_packed_kv_step(addresses: torch.Tensor, metadata, kernel_block_size: int | None = None) -> PackedKVStep:
@@ -483,6 +566,11 @@ def _make_plan(
             width = units_for_precision(precision, addresses.shape[1])
             pages = addresses.index_select(0, pages)[:, :width]
             write_pages = addresses.index_select(0, write_pages)[:, :width]
+        elif step.shared_pages is not None:
+            # Legacy rows live in aligned BF16 pages.  A native INT8 block that
+            # migrated to legacy reuses its even INT8 pair's BF16 page.
+            pages = _shared_page_lookup(step, pages, "bf16", bf16_fallback=True)
+            write_pages = _shared_page_lookup(step, write_pages, "bf16", bf16_fallback=True)
         plans.append(
             FormatBatch(
                 precision,
@@ -971,6 +1059,12 @@ def _native_c8_pages(impl, caches, block_size: int, kv_heads: int, head_size: in
 
     if block_size != C8_KERNEL_BLOCK_SIZE or caches[0].ndim != 4:
         return None
+    shared_views = getattr(caches[0], "_d1_shared_views", None)
+    if shared_views is not None:
+        pages = (shared_views.k_int8, shared_views.v_int8)
+        impl._native_c8_pages_cache = pages
+        impl._native_c8_kernel_block_size = shared_views.kernel_block_size
+        return pages, shared_views.kernel_block_size
     num_pages = caches[0].shape[0]
     shape = (num_pages, block_size, kv_heads * head_size)
     pages = getattr(impl, "_native_c8_pages_cache", None)
@@ -1254,14 +1348,27 @@ def _native_c8_plan(
     if not query_rows:
         return None
     table = metadata.block_tables
+    if step.shared_pages is not None:
+        int8_table_full = _shared_page_table(step, table, "int8")
+        bf16_table_full = _shared_page_table(step, table, "bf16")
+        int8_slots_full = _shared_page_slots(step, metadata.slot_mapping, "int8")
+        bf16_slots_full = _shared_page_slots(step, metadata.slot_mapping, "bf16")
+    else:
+        int8_table_full = bf16_table_full = table
+        int8_slots_full = bf16_slots_full = metadata.slot_mapping
     row_ids = _indices(query_rows, table)
-    write_slots = metadata.slot_mapping.index_select(0, row_ids).long()
+    write_slots = int8_slots_full.index_select(0, row_ids).long()
+    bf16_write_slots = (
+        bf16_slots_full.index_select(0, row_ids).long() if step.shared_pages is not None else None
+    )
     decode = all(length == 1 for length in query_lens) and all(rid in decode_ids for rid in request_ids)
+    table_rows = _indices(list(selected_rows), table)
+    int8_rows = int8_table_full.index_select(0, table_rows).to(dtype=torch.int32).contiguous()
+    bf16_rows = bf16_table_full.index_select(0, table_rows).to(dtype=torch.int32).contiguous()
     kernel_table = None
     if decode:
         max_kernel = max((length + kernel_block_size - 1) // kernel_block_size for length in seq_lens)
-        table_rows = _indices(list(selected_rows), table)
-        kernel_table = table.index_select(0, table_rows)[:, :max_kernel].to(dtype=torch.int32).contiguous()
+        kernel_table = int8_rows[:, :max_kernel].contiguous()
     return NativeC8Plan(
         row_ids,
         list(accumulate(query_lens)),
@@ -1276,6 +1383,9 @@ def _native_c8_plan(
         None,
         selected_rows,
         tuple(request_ids),
+        bf16_write_slots=bf16_write_slots,
+        int8_block_table=int8_rows,
+        bf16_block_table=bf16_rows,
     )
 
 
@@ -1401,9 +1511,12 @@ def _native_c8_dequant_decode_kv(
     metadata,
     block_size: int,
     scales: NativeC8Scales,
+    step: MixedKVStep | None = None,
 ):
     """Expand native INT8 ND pages to BF16 TND only for prefill/chunked steps."""
     table = metadata.block_tables
+    if step is not None and step.shared_pages is not None:
+        table = _shared_page_table(step, metadata.block_tables, "int8")
     request_rows = plan.request_rows or tuple(range(len(plan.seq_lens)))
     rows = []
     for table_row, length in zip(request_rows, plan.seq_lens, strict=True):
@@ -1459,14 +1572,20 @@ def _get_bf16_paged_views(impl, caches, block_size: int):
 def _write_bf16_prefill_cache(caches, plan: NativeC8Plan, key_rows: torch.Tensor, value_rows: torch.Tensor) -> None:
     import torch_npu
 
-    if plan.write_slots_i32 is None:
-        plan.write_slots_i32 = plan.write_slots.to(torch.int32).contiguous()
+    if plan.bf16_write_slots is not None:
+        if plan.bf16_write_slots_i32 is None:
+            plan.bf16_write_slots_i32 = plan.bf16_write_slots.to(torch.int32).contiguous()
+        slots = plan.bf16_write_slots_i32
+    else:
+        if plan.write_slots_i32 is None:
+            plan.write_slots_i32 = plan.write_slots.to(torch.int32).contiguous()
+        slots = plan.write_slots_i32
     torch_npu.npu_scatter_pa_kv_cache(
         key=key_rows,
         value=value_rows,
         key_cache=caches[0],
         value_cache=caches[1],
-        slot_mapping=plan.write_slots_i32,
+        slot_mapping=slots,
         cache_mode="Norm",
     )
 
@@ -1504,16 +1623,25 @@ def _paged_bf16_attention(
 def _make_c8_prefill_plan(plan: NativeC8Plan, metadata) -> NativeC8PrefillPlan:
     count = len(plan.query_spans)
     request_rows = plan.request_rows or tuple(range(count))
-    table_rows = _indices(list(request_rows), metadata.block_tables)
-    table = metadata.block_tables.index_select(0, table_rows).to(dtype=torch.int32).contiguous()
+    if plan.int8_block_table is not None:
+        int8_table = plan.int8_block_table.to(dtype=torch.int32).contiguous()
+        bf16_table = (
+            plan.bf16_block_table.to(dtype=torch.int32).contiguous()
+            if plan.bf16_block_table is not None
+            else int8_table
+        )
+    else:
+        table_rows = _indices(list(request_rows), metadata.block_tables)
+        int8_table = metadata.block_tables.index_select(0, table_rows).to(dtype=torch.int32).contiguous()
+        bf16_table = int8_table
     decode_requests = [i for i, (start, end) in enumerate(plan.query_spans) if end - start == 1]
     prefill_requests = [i for i, (start, end) in enumerate(plan.query_spans) if end - start > 1]
     prefill = NativeC8PrefillPlan(prefixed=True)
     if decode_requests:
         decode_row_ids = [plan.query_spans[i][0] for i in decode_requests]
-        prefill.decode_rows = _indices(decode_row_ids, table)
-        request_rows = _indices(decode_requests, table)
-        prefill.decode_block_table = table.index_select(0, request_rows)
+        prefill.decode_rows = _indices(decode_row_ids, int8_table)
+        request_rows = _indices(decode_requests, int8_table)
+        prefill.decode_block_table = int8_table.index_select(0, request_rows)
         prefill.decode_seq_lens = [plan.seq_lens[i] for i in decode_requests]
         prefill.decode_start = decode_row_ids[0] if decode_row_ids else -1
         prefill.decode_contiguous = bool(decode_row_ids) and decode_row_ids == list(
@@ -1526,9 +1654,9 @@ def _make_c8_prefill_plan(plan: NativeC8Plan, metadata) -> NativeC8PrefillPlan:
             start, end = plan.query_spans[index]
             row_ids.extend(range(start, end))
             query_lens.append(end - start)
-        prefill.prefill_rows = _indices(row_ids, table)
-        request_rows = _indices(prefill_requests, table)
-        prefill.prefill_block_table = table.index_select(0, request_rows)
+        prefill.prefill_rows = _indices(row_ids, bf16_table)
+        request_rows = _indices(prefill_requests, bf16_table)
+        prefill.prefill_block_table = bf16_table.index_select(0, request_rows)
         prefill.prefill_q_ends = list(accumulate(query_lens))
         prefill.prefill_kv_lens = [plan.seq_lens[i] for i in prefill_requests]
         prefill.prefill_start = row_ids[0] if row_ids else -1
@@ -1731,7 +1859,7 @@ def _forward_native_c8(
         keys = key_rows
         values = value_rows
     else:
-        dense = _native_c8_dequant_decode_kv(plan, pages, metadata, block_size, scales)
+        dense = _native_c8_dequant_decode_kv(plan, pages, metadata, block_size, scales, step)
         if dense is None:
             return None
         keys, values = dense
@@ -1808,12 +1936,20 @@ def _native_c8_convert_history_layer(
         positions = torch.arange(history_len, device=table.device)
         logical_pages = table[row, positions // block_size].long()
         offsets = positions % block_size
-        flat_rows = logical_pages * block_size + offsets
+        if step.shared_pages is not None:
+            physical_units = _shared_page_lookup(step, logical_pages, "int8")
+            if physical_units.numel() and bool((physical_units < 0).any()):
+                raise NativeC8LayoutError(f"Native history mapping missing for request {request_id!r}.")
+            target_pages = physical_units // 2
+            flat_rows = physical_units * block_size + offsets
+        else:
+            target_pages = logical_pages
+            flat_rows = logical_pages * block_size + offsets
         if flat_rows.numel() and int(flat_rows.max().item()) >= raw_keys.shape[0]:
             raise NativeC8LayoutError(f"Native history page out of range for request {request_id!r}.")
-        if int(logical_pages.max().item()) >= caches[0].shape[0] if logical_pages.numel() else False:
+        if int(target_pages.max().item()) >= caches[0].shape[0] if target_pages.numel() else False:
             raise NativeC8LayoutError(f"Legacy cache page out of range for request {request_id!r}.")
-        planned.append((request_id, precision, logical_pages, offsets, flat_rows, history_len))
+        planned.append((request_id, precision, target_pages, offsets, flat_rows, history_len))
         total_tokens += history_len
         total_bytes += _native_c8_conversion_bytes(history_len, heads, head_size, precision)
 
@@ -2092,6 +2228,7 @@ def _forward_legacy_subset(
         allow_fused
         and step.fuse_decode_kv
         and step.packed is None
+        and step.shared_pages is None
         and len(step.decode_request_ids) == len(step.request_ids)
         and _fused_decode_layout(key, value, caches, metadata)
     ):

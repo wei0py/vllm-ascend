@@ -316,3 +316,150 @@ def test_capacity_pressure_shared_pool_admits_more_resident_tokens():
     assert released == d1_steady_per_request
     assert pool.used_units == 2048 - d1_steady_per_request + 60
     assert pool.used_units + pool.free_units == capacity
+
+
+def test_live_pool_releases_temp_pairs_and_reuses_them():
+    from vllm_ascend.core.mixed_kv_page_pool import SharedLivePagePool
+
+    pool = SharedLivePagePool(120, subpages=5)
+    assert pool.capacity_units == 120 and pool.capacity_pairs == 60
+    block1 = pool.allocate_block(1, owner="A", format="int8", prefill_temp=True)
+    assert len(block1.int8_units) == 5
+    assert all(unit % 2 == 0 for unit in block1.int8_units)
+    assert len(block1.temp_bf16_pages) == 5
+    assert len(block1.temp_bf16_pages) == len(set(block1.temp_bf16_pages))
+    assert pool.used_pairs == 10
+    update = pool.block_update(1)
+    assert len(update) == 10
+    assert all(unit >= 0 for unit in update)
+
+    temp_pages = set(block1.temp_bf16_pages)
+    released = pool.release_prefill_temp(1)
+    assert released == 5
+    assert pool.used_pairs == 5
+    # Mapping update now clears BF16 temp pages while keeping even INT8 units.
+    update = pool.block_update(1)
+    assert update[5:] == (-1,) * 5 and update[:5] == block1.int8_units
+    assert any(event["event"] == "release_prefill_temp" and event["block_id"] == 1 for event in pool.release_events)
+
+    # The next native block reuses the released pairs for its INT8 storage.
+    block2 = pool.allocate_block(2, owner="B", format="int8", prefill_temp=True)
+    assert {unit // 2 for unit in block2.int8_units} == temp_pages
+    assert set(block2.temp_bf16_pages) == {10, 11, 12, 13, 14}
+    assert set(block2.int8_units) == {10, 12, 14, 16, 18}
+
+    assert pool.free_block(1) == 5
+    freed_pages = {unit // 2 for unit in block1.int8_units}
+    bf16 = pool.allocate_block(3, owner="C", format="bf16")
+    assert set(bf16.bf16_pages) <= freed_pages
+    assert pool.free_owner("B") == 10
+    assert pool.free_owner("C") == 5
+    assert pool.used_pairs == 0 and pool.free_pairs == 60
+
+
+def test_live_shared_page_mapping_and_views_alias_the_same_storage():
+    import torch
+
+    from vllm_ascend.attention.mixed_kv import (
+        MixedKVStep,
+        SharedPageStep,
+        _shared_page_lookup,
+        _shared_page_slots,
+        _shared_page_table,
+    )
+
+    int8_map = torch.zeros((4, 5), dtype=torch.int32)
+    bf16_map = torch.zeros((4, 5), dtype=torch.int32)
+    # Logical manager block 1 -> five even INT8 units and five BF16 temp pages.
+    int8_map[1] = torch.tensor([0, 2, 4, 6, 8], dtype=torch.int32)
+    bf16_map[1] = torch.tensor([5, 6, 7, 8, 9], dtype=torch.int32)
+    shared = SharedPageStep(int8_map, bf16_map, 5, 128, 640)
+    step = MixedKVStep(("r",), {"r": ("int8", False)}, shared_pages=shared)
+    logical_kernel_pages = torch.tensor([5, 6, 7, 8, 9], dtype=torch.int32)  # manager 1, subpages 0..4
+    assert _shared_page_lookup(step, logical_kernel_pages, "int8").tolist() == [0, 2, 4, 6, 8]
+    assert _shared_page_lookup(step, logical_kernel_pages, "bf16").tolist() == [5, 6, 7, 8, 9]
+    # After temp release, fallback BF16 pages derive from the even INT8 unit pair.
+    bf16_map[1] = -1
+    assert _shared_page_table(step, logical_kernel_pages, "bf16", bf16_fallback=True).tolist() == [0, 1, 2, 3, 4]
+    slots = torch.tensor([640, 640 + 127, 640 + 128, 640 + 3], dtype=torch.int64)
+    mapped_slots = _shared_page_slots(step, slots, "int8")
+    assert mapped_slots.tolist() == [0 * 128, 0 * 128 + 127, 2 * 128, 0 * 128 + 3]
+    assert _shared_page_slots(step, torch.tensor([-1], dtype=torch.int32), "int8").tolist() == [-1]
+
+    # Verify the BF16 view of an aligned pair aliases the two even/odd INT8 units.
+    from vllm_ascend.core.mixed_kv_page_pool import SharedCacheViews
+
+    capacity_units = 10
+    raw = torch.zeros((2, capacity_units, 7, 2, 4), dtype=torch.int8)
+    k_bf16 = (
+        raw[0].reshape(-1)
+        .view(torch.bfloat16)
+        .view(capacity_units // 2, 7, 2, 4)
+    )
+    k_int8 = raw[0].reshape(capacity_units, 7, 2 * 4)
+    v_bf16 = raw[1].reshape(-1).view(torch.bfloat16).view(capacity_units // 2, 7, 2, 4)
+    v_int8 = raw[1].reshape(capacity_units, 7, 2 * 4)
+    views = SharedCacheViews(k_int8, v_int8, k_bf16, v_bf16, capacity_units, 2, 7)
+    assert views.k_bf16.data_ptr() == views.k_int8.data_ptr()
+    payload = torch.arange(7 * 2 * 4, dtype=torch.bfloat16).view(1, 7, 2, 4)
+    k_bf16[1:2] = payload
+    assert torch.equal(k_bf16[1:2], payload)
+    flat = k_int8[2].reshape(-1).view(torch.bfloat16)
+    flat2 = k_int8[3].reshape(-1).view(torch.bfloat16)
+    assert torch.equal(torch.cat((flat, flat2)).view(7, 2, 4), payload[0])
+
+
+def test_shared_page_manager_falls_back_to_legacy_when_native_reservation_fails():
+    import torch
+    from vllm import SamplingParams
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+    from vllm.v1.request import Request
+
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.core.mixed_kv_scheduler import SharedPageKVCacheManager
+
+    spec = FullAttentionSpec(block_size=640, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    group = KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(spec)})
+    # num_blocks=4 -> capacity_units=30 -> capacity_pairs=15.
+    config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
+    manager = SharedPageKVCacheManager(
+        config,
+        max_model_len=1280,
+        scheduler_block_size=640,
+        hash_block_size=640,
+        enable_caching=False,
+    )
+
+    def request(name, precision, tokens):
+        params = SamplingParams(max_tokens=4, extra_args={"kv_cache_precision": precision})
+        return Request(request_id=name, prompt_token_ids=[1] * tokens, sampling_params=params, pooling_params=None)
+
+    long_native = request("long", "int8", 1280)
+    # Native prefill of 2 blocks needs 2*5*2=20 pairs; only 15 exist, but
+    # legacy BF16 needs 2*5=10 pairs, so the manager must choose legacy before
+    # the first write instead of failing midway.
+    assert manager.has_storage_for_request(long_native, 1280)
+    assert manager.layout("long") == "legacy_int8"
+    blocks = manager.allocate_slots(long_native, 1280)
+    assert blocks is not None
+    block_ids = blocks.get_block_ids()[manager.attention_group_id]
+    assert len(block_ids) == 2
+    assert all(manager.pool.get_block(block_id).format == "bf16" for block_id in block_ids)
+    assert manager.pool.used_pairs == 10
+    manager.free(long_native)
+    assert manager.pool.used_pairs == 0
+
+    short_native = request("short", "int8", 640)
+    # One prefill block needs 10 pairs, so this one fits native with reservation.
+    assert manager.has_storage_for_request(short_native, 640)
+    assert manager.layout("short") == "native"
+    manager.allocate_slots(short_native, 640)
+    assert manager.pool.used_pairs == 10
+    manager.mark_prefill_complete("short")
+    manager.release_pending_prefills()
+    assert manager.pool.used_pairs == 5
+    update = manager.take_updates()
+    assert update[2][5:] == (-1,) * 5  # second block is the released tail? all temp cleared
+    manager.free(short_native)
+    assert manager.pool.used_pairs == 0

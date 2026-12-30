@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import ceil
-from typing import Hashable
+from typing import Any, Hashable
 
 from vllm_ascend.core.mixed_kv_arena import units_for_precision
 
@@ -574,4 +574,234 @@ class SharedKVPagePool:
         )
         self._dirty.clear()
         self._released.clear()
+        return updates
+
+
+@dataclass(slots=True)
+class SharedCacheViews:
+    """Views of one attention layer over the shared BF16/INT8 backing buffer."""
+
+    k_int8: Any
+    v_int8: Any
+    k_bf16: Any
+    v_bf16: Any
+    capacity_units: int
+    subpages: int
+    kernel_block_size: int = KERNEL_BLOCK_SIZE
+
+
+# ---------------------------------------------------------------------------
+# Live scheduler allocator used by the D1 engine path
+# ---------------------------------------------------------------------------
+
+
+def use_shared_page_pool(vllm_config) -> bool:
+    config = (getattr(vllm_config, "additional_config", None) or {}).get("mixed_kv_cache_config", {})
+    return config.get("enabled") is True and config.get("shared_page_pool") is True
+
+
+def shared_subpages_per_manager_block(block_size: int, kernel_block_size: int = KERNEL_BLOCK_SIZE) -> int:
+    if block_size <= 0 or kernel_block_size <= 0 or block_size % kernel_block_size:
+        raise ValueError("Shared KV page pool needs a manager block size divisible by the kernel block size.")
+    return block_size // kernel_block_size
+
+
+def shared_int8_manager_bytes(spec) -> int:
+    """Bytes of one INT8 manager block (half of its BF16 page payload)."""
+    return spec.page_size_bytes // 2
+
+
+def shared_manager_block_bytes(spec) -> int:
+    """Bytes of one BF16 manager block shared by both formats in D1."""
+    return spec.page_size_bytes
+
+
+@dataclass(slots=True)
+class LiveBlock:
+    """Physical mapping for one logical manager block in the live D1 pool."""
+
+    block_id: int
+    owner: str
+    format: str
+    int8_units: tuple[int, ...] = ()
+    bf16_pages: tuple[int, ...] = ()
+    temp_bf16_pages: tuple[int, ...] = ()
+
+
+class SharedLivePagePool:
+    """Pair-granular physical pool for the D1 scheduler path.
+
+    A physical pair owns two contiguous storage subunits: an even subunit for
+    an INT8 ND kernel page and the odd partner reserved for an in-place
+    INT8 -> BF16 fallback.  A BF16 kernel page uses the same aligned pair.
+    The pair therefore maps directly to the BF16 page view and to the even
+    subunit of the INT8 ND page view of the shared backing buffer.
+    """
+
+    def __init__(
+        self,
+        capacity_units: int,
+        subpages: int = SUBPAGES_PER_MANAGER_BLOCK,
+        kernel_block_size: int = KERNEL_BLOCK_SIZE,
+    ) -> None:
+        if capacity_units <= 0 or subpages <= 0:
+            raise ValueError("The live shared KV pool needs a positive capacity and subpage count.")
+        self.capacity_units = capacity_units
+        self.capacity_pairs = capacity_units // 2
+        if self.capacity_pairs < subpages:
+            raise ValueError("The live shared KV pool is smaller than one manager page.")
+        self.subpages = subpages
+        self.kernel_block_size = kernel_block_size
+        self._free_pairs: list[int] = list(reversed(range(self.capacity_pairs)))
+        self._blocks: dict[int, LiveBlock] = {}
+        self._dirty: dict[int, tuple[int, ...]] = {}
+        self.release_events: list[dict] = []
+
+    @property
+    def free_pairs(self) -> int:
+        return len(self._free_pairs)
+
+    @property
+    def used_pairs(self) -> int:
+        return self.capacity_pairs - len(self._free_pairs)
+
+    @property
+    def used_units(self) -> int:
+        return self.used_pairs * 2
+
+    @property
+    def reclaimable_units(self) -> int:
+        # The odd partner of each native INT8 pair is held for fallback and is
+        # not returned to the free list until the block is freed.
+        return sum(
+            len(block.int8_units) for block in self._blocks.values() if block.format == "int8"
+        )
+
+    def pairs_needed(self, format: str, blocks: int = 1, prefill_temp: bool = False) -> int:
+        return blocks * self.subpages * (2 if format == "int8" and prefill_temp else 1)
+
+    def allocate_block(
+        self,
+        block_id: int,
+        *,
+        owner: str,
+        format: str,
+        prefill_temp: bool = False,
+    ) -> LiveBlock:
+        if format not in ("bf16", "int8"):
+            raise ValueError(f"Unsupported D1 live page format {format!r}.")
+        if block_id <= 0 or block_id in self._blocks:
+            raise PagePoolStateError("Live D1 allocation needs a distinct positive logical block id.")
+        if prefill_temp and format != "int8":
+            raise ValueError("Temporary BF16 prefill pages are only needed beside native INT8 pages.")
+        needed = self.pairs_needed(format, 1, prefill_temp)
+        if needed > self.free_pairs:
+            raise PoolExhausted(
+                f"Live shared KV pool needs {needed} pairs but only {self.free_pairs} are free."
+            )
+        auth_pages = tuple(self._free_pairs.pop() for _ in range(self.subpages))
+        if format == "int8":
+            int8_units = tuple(2 * pair for pair in auth_pages)
+            temp_pages: tuple[int, ...] = ()
+            if prefill_temp:
+                temp_pages = tuple(self._free_pairs.pop() for _ in range(self.subpages))
+            block = LiveBlock(
+                block_id=block_id,
+                owner=owner,
+                format="int8",
+                int8_units=int8_units,
+                bf16_pages=temp_pages,
+                temp_bf16_pages=temp_pages,
+            )
+        else:
+            block = LiveBlock(
+                block_id=block_id,
+                owner=owner,
+                format="bf16",
+                bf16_pages=auth_pages,
+            )
+        self._blocks[block_id] = block
+        self._dirty[block_id] = self.block_update(block_id)
+        return block
+
+    def _page_update(self, block: LiveBlock) -> tuple[int, ...]:
+        int8 = block.int8_units or (-1,) * self.subpages
+        bf16 = block.bf16_pages or (-1,) * self.subpages
+        # int8 is already length subpages when present; normalize defensively.
+        if len(int8) != self.subpages:
+            int8 = tuple(int8) + (-1,) * (self.subpages - len(int8))
+        if len(bf16) != self.subpages:
+            bf16 = tuple(bf16) + (-1,) * (self.subpages - len(bf16))
+        return (*int8, *bf16)
+
+    def block_update(self, block_id: int) -> tuple[int, ...]:
+        return self._page_update(self._blocks[block_id])
+
+    def release_prefill_temp(self, block_id: int) -> int:
+        block = self._blocks.get(block_id)
+        if block is None or not block.temp_bf16_pages:
+            return 0
+        released = block.temp_bf16_pages
+        self._free_pairs.extend(released)
+        block.temp_bf16_pages = ()
+        block.bf16_pages = ()
+        self._dirty[block_id] = self.block_update(block_id)
+        self.release_events.append(
+            {
+                "event": "release_prefill_temp",
+                "block_id": block_id,
+                "owner": block.owner,
+                "physical_pairs": list(released),
+                "int8_units": list(block.int8_units),
+            }
+        )
+        return len(released)
+
+    def release_prefill_temp_for_owner(self, owner: str) -> int:
+        released = 0
+        for block_id in sorted(self._blocks):
+            block = self._blocks[block_id]
+            if block.owner == owner and block.temp_bf16_pages:
+                released += self.release_prefill_temp(block_id)
+        return released
+
+    def free_block(self, block_id: int) -> int:
+        block = self._blocks.pop(block_id, None)
+        if block is None:
+            return 0
+        pairs = list(block.int8_units and [unit // 2 for unit in block.int8_units] or [])
+        pairs.extend(block.bf16_pages)
+        pairs.extend(block.temp_bf16_pages)
+        # bf16_pages and temp_bf16_pages alias for native blocks; deduplicate.
+        unique_pairs = list(dict.fromkeys(pairs))
+        self._free_pairs.extend(unique_pairs)
+        self._dirty[block_id] = (-1,) * (self.subpages * 2)
+        self.release_events.append(
+            {
+                "event": "free_block",
+                "block_id": block_id,
+                "owner": block.owner,
+                "format": block.format,
+                "physical_pairs": unique_pairs,
+                "int8_units": list(block.int8_units),
+            }
+        )
+        return len(unique_pairs)
+
+    def free_owner(self, owner: str) -> int:
+        released = 0
+        for block_id in sorted(block_id for block_id, block in self._blocks.items() if block.owner == owner):
+            released += self.free_block(block_id)
+        return released
+
+    def block_format(self, block_id: int) -> str | None:
+        block = self._blocks.get(block_id)
+        return None if block is None else block.format
+
+    def get_block(self, block_id: int) -> LiveBlock | None:
+        return self._blocks.get(block_id)
+
+    def take_updates(self) -> dict[int, tuple[int, ...]]:
+        updates = self._dirty
+        self._dirty = {}
         return updates
