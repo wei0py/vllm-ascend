@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import os
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -40,6 +41,10 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.mixed_kv import (
+    reset_mixed_kv_capture_format,
+    set_mixed_kv_capture_format,
+)
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -112,8 +117,87 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
+        # Fixed-page pure native INT8 decode graphs are captured separately
+        # from BF16 graphs and keyed by the same descriptors. Never reuse a
+        # BF16 graph for INT8 replay.
+        self.native_c8_graphs: dict[BatchExecutionDescriptor, Any] = {}
+        self.native_c8_graph_info: dict[BatchExecutionDescriptor, dict[str, Any]] = {}
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+
+    def _native_c8_graph_enabled(self) -> bool:
+        ascend_config = getattr(self.model_runner, "ascend_config", None)
+        mixed = getattr(ascend_config, "mixed_kv_cache_config", None)
+        if mixed is None:
+            return False
+        return bool(
+            mixed.enabled
+            and mixed.graph_decode
+            and mixed.native_int8_decode
+            and mixed.native_int8_graph
+            and getattr(self.model_runner, "_native_c8_graph_ready", False)
+        )
+
+    def _active_graph_format(self) -> str:
+        return str(getattr(self.model_runner, "_mixed_kv_graph_format", "bf16") or "bf16")
+
+    def _native_c8_graph_descriptor_valid(self, desc: BatchExecutionDescriptor) -> bool:
+        if os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISMATCH"):
+            return False
+        mismatch_rank = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISMATCH_TP_RANK")
+        if mismatch_rank is not None:
+            tp_rank, _ = self.model_runner._mixed_kv_trace_parallel_rank()
+            if tp_rank == int(mismatch_rank):
+                return False
+        graph = self.native_c8_graphs.get(desc)
+        info = self.native_c8_graph_info.get(desc)
+        if graph is None or info is None or not isinstance(graph, UpdatableGraph):
+            return False
+        expected = int(getattr(self.model_runner, "_mixed_kv_expected_attention_layers_count", 0))
+        return bool(
+            expected > 0
+            and info.get("format") == "int8"
+            and info.get("attention_layers") == expected
+            and info.get("fia_tasks") == expected
+            and info.get("write_calls") == expected
+            and len(graph.tasks) == expected
+        )
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len=max_query_len,
+            num_ubatches=num_ubatches,
+        )
+        if self._active_graph_format() == "int8" and desc.cg_mode == CUDAGraphMode.FULL:
+            if not self._native_c8_graph_descriptor_valid(desc):
+                # Missing or invalid INT8 graph: fall back to A1 eager before
+                # any model/attention execution for this batch.
+                self.model_runner._mixed_kv_pending_graph_reason = "native_c8_graph_unavailable"
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
+        return desc
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self.native_c8_graphs.clear()
+        self.native_c8_graph_info.clear()
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -125,6 +209,25 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     metadata.finish()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        """Replay the graph for the batch format, isolating INT8 from BF16."""
+        if self._active_graph_format() == "int8":
+            graph = self.native_c8_graphs.get(desc)
+            if graph is None or not self._native_c8_graph_descriptor_valid(desc):
+                raise RuntimeError("Native INT8 graph replay requested without a valid captured graph.")
+            saved_graph = self.graphs.get(desc)
+            self.graphs[desc] = graph
+            try:
+                return self._run_fullgraph_current(desc)
+            finally:
+                if saved_graph is not None:
+                    self.graphs[desc] = saved_graph
+                else:
+                    self.graphs.pop(desc, None)
+        return self._run_fullgraph_current(desc)
+
+    def _run_fullgraph_current(
+        self, desc: BatchExecutionDescriptor
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
@@ -192,7 +295,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                result = super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -206,10 +309,115 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+            if self._native_c8_graph_enabled():
+                self._capture_native_c8_graphs(
+                    model,
+                    model_state,
+                    input_buffers,
+                    intermediate_tensors,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                    lora_capture_hook=lora_capture_hook,
+                    capture_kwargs=capture_kwargs,
+                    pcp_manager=pcp_manager,
+                )
+            return result
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def _capture_native_c8_graphs(
+        self,
+        model: nn.Module,
+        model_state: ModelState,
+        input_buffers: InputBuffers,
+        intermediate_tensors: IntermediateTensors | None,
+        block_tables: BlockTables,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        *,
+        use_aux_hidden_state_outputs: bool,
+        lora_capture_hook: Callable[[int, int, int], None] | None,
+        capture_kwargs: dict[str, Any],
+        pcp_manager: Any,
+    ) -> None:
+        """Capture pure INT8 fixed-page single-token decode graphs."""
+        saved_graphs = self.graphs
+        saved_descs = self._capture_descs
+        decode_descs = {
+            CUDAGraphMode.FULL: [
+                desc
+                for desc in saved_descs.get(CUDAGraphMode.FULL, [])
+                if desc.uniform_token_count == 1
+                and desc.num_reqs is not None
+                and desc.num_reqs <= 16
+            ]
+        }
+        decode_descs = {mode: descs for mode, descs in decode_descs.items() if descs}
+        if not decode_descs:
+            return
+        self.graphs = self.native_c8_graphs
+        self._capture_descs = decode_descs
+        token = set_mixed_kv_capture_format("int8")
+        try:
+            with communicator_switch():
+                super().capture(
+                    model,
+                    model_state,
+                    input_buffers,
+                    intermediate_tensors,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    pcp_manager=pcp_manager,
+                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                    lora_capture_hook=lora_capture_hook,
+                    progress_bar_desc="Capturing native INT8 decode graphs",
+                    **capture_kwargs,
+                )
+        finally:
+            reset_mixed_kv_capture_format(token)
+            self.graphs = saved_graphs
+            self._capture_descs = saved_descs
+        expected = int(getattr(self.model_runner, "_mixed_kv_expected_attention_layers_count", 0))
+        for desc in list(self.native_c8_graphs):
+            graph = self.native_c8_graphs[desc]
+            info = getattr(graph, "native_c8_capture_info", None)
+            valid = False
+            if info is not None:
+                layers = set(info.get("layers", ()))
+                valid = bool(
+                    expected > 0
+                    and info.get("format") == "int8"
+                    and len(layers) == expected
+                    and info.get("write_calls") == expected
+                    and info.get("fia_tasks") == expected
+                    and isinstance(graph, UpdatableGraph)
+                    and len(graph.tasks) == expected
+                )
+                self.native_c8_graph_info[desc] = {
+                    "format": "int8",
+                    "attention_layers": len(layers),
+                    "write_calls": int(info.get("write_calls", 0)),
+                    "fia_tasks": int(info.get("fia_tasks", 0)),
+                    "task_count": len(graph.tasks) if isinstance(graph, UpdatableGraph) else 0,
+                }
+            if not valid:
+                logger.warning(
+                    "Dropping incomplete native INT8 graph batch=%s: expected layers=%d info=%s",
+                    desc.num_reqs,
+                    expected,
+                    self.native_c8_graph_info.get(desc),
+                )
+                self.native_c8_graphs.pop(desc, None)
+                self.native_c8_graph_info.pop(desc, None)
+        logger.info(
+            "Captured native INT8 decode graphs for request sizes %s",
+            sorted(desc.num_reqs for desc in self.native_c8_graphs if desc.num_reqs is not None),
+        )
 
 
 class ModelWithContext(nn.Module):

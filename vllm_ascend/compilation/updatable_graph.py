@@ -56,6 +56,10 @@ class SharedSource:
 _ACTIVE_GRAPH: ContextVar["UpdatableGraph | None"] = ContextVar("capturing_updatable_graph", default=None)
 
 
+def get_active_graph() -> "UpdatableGraph | None":
+    return _ACTIVE_GRAPH.get()
+
+
 @dataclass(slots=True)
 class GraphUpdateTask:
     operation: Callable[..., Any]
