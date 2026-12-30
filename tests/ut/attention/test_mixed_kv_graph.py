@@ -136,6 +136,102 @@ def test_configure_mixed_kv_relaxes_only_enforce_eager_for_graph_decode():
             )
 
 
+@pytest.mark.parametrize(
+    ("tp", "pp", "graph_decode", "ok"),
+    [
+        (1, 1, False, True),
+        (2, 1, False, False),
+        (2, 1, True, True),
+        (4, 1, True, False),
+        (2, 2, True, False),
+    ],
+)
+def test_configure_mixed_kv_allows_only_tp2_with_graph_decode(tp, pp, graph_decode, ok):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=False, scheduler_cls=None),
+        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False, enable_extensible_kv_cache=False),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            enforce_eager=not graph_decode,
+            is_encoder_decoder=False,
+            runner_type="generate",
+            use_mla=False,
+            original_max_model_len=4096,
+        ),
+        quant_config=None,
+        speculative_config=None,
+        kv_transfer_config=None,
+        lora_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        additional_config={"mixed_kv_cache_config": {"enabled": True}},
+    )
+    ascend_config = SimpleNamespace(
+        mixed_kv_cache_config=MixedKVCacheConfig(enabled=True, graph_decode=graph_decode),
+        enable_kv_nz=False,
+        scheduler_config=SimpleNamespace(enable_balance_scheduling=False),
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+    )
+    with patch(
+        "vllm_ascend.device.device_config.get_ascend_device_type",
+        return_value=AscendDeviceType.A2,
+    ):
+        if ok:
+            configure_mixed_kv(config, ascend_config)
+            assert config.additional_config["mixed_kv_cache_config"]["graph_decode"] is graph_decode
+        else:
+            with pytest.raises(ValueError, match="TP=PP=DP=PCP=DCP=1"):
+                configure_mixed_kv(config, ascend_config)
+
+
+def test_configure_mixed_kv_rejects_packed_pages_on_tp2():
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=False, scheduler_cls=None),
+        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False, enable_extensible_kv_cache=False),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            enforce_eager=False,
+            is_encoder_decoder=False,
+            runner_type="generate",
+            use_mla=False,
+            original_max_model_len=4096,
+        ),
+        quant_config=None,
+        speculative_config=None,
+        kv_transfer_config=None,
+        lora_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        additional_config={"mixed_kv_cache_config": {"enabled": True}},
+    )
+    ascend_config = SimpleNamespace(
+        mixed_kv_cache_config=MixedKVCacheConfig(enabled=True, graph_decode=True, packed_pages=True),
+        enable_kv_nz=False,
+        scheduler_config=SimpleNamespace(enable_balance_scheduling=False),
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+    )
+    with (
+        patch(
+            "vllm_ascend.device.device_config.get_ascend_device_type",
+            return_value=AscendDeviceType.A2,
+        ),
+        pytest.raises(ValueError, match="Packed KV is only supported on TP=1"),
+    ):
+        configure_mixed_kv(config, ascend_config)
+
+
 def test_graph_fallback_reasons_for_shape_and_format_guards():
     ids = [f"req-{i}" for i in range(16)]
     bf16 = {req_id: ("bf16", False) for req_id in ids}

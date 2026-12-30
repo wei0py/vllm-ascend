@@ -160,9 +160,12 @@ def configure_mixed_kv(config, ascend_config) -> None:
             "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler",
         )
         and not ascend_config.scheduler_config.enable_balance_scheduling,
-        "TP=PP=DP=PCP=DCP=1": (
-            parallel.tensor_parallel_size
-            == parallel.pipeline_parallel_size
+        "TP=PP=DP=PCP=DCP=1 (or TP=2 with graph_decode)": (
+            (
+                parallel.tensor_parallel_size == 1
+                or (parallel.tensor_parallel_size == 2 and mixed.graph_decode)
+            )
+            and parallel.pipeline_parallel_size
             == parallel.data_parallel_size
             == parallel.prefill_context_parallel_size
             == parallel.decode_context_parallel_size
@@ -183,6 +186,8 @@ def configure_mixed_kv(config, ascend_config) -> None:
     if missing := [name for name, passed in requirements.items() if not passed]:
         raise ValueError("Mixed KV configuration requires " + ", ".join(missing) + ".")
 
+    if parallel.tensor_parallel_size > 1 and mixed.packed_pages:
+        raise ValueError("Packed KV is only supported on TP=1.")
     if mixed.packed_int4 and not mixed.packed_pages:
         raise ValueError("packed_int4 requires packed_pages.")
     if mixed.packed_pages and (

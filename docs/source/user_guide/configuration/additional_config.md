@@ -86,9 +86,10 @@ The details of each configuration option are as follows:
 ### Mixed KV Cache
 
 Enable on Ascend 910B or 910C with a BF16 decoder model that uses standard
-full attention. The experimental path requires one device, eager execution,
-synchronous scheduling and no prefix caching, speculative decoding, or KV
-transfer or offload. Recurrent GDN state uses the original cache layout.
+full attention. The experimental path requires one device with eager execution,
+or single-node TP=2 when `graph_decode=true`, synchronous scheduling and no
+prefix caching, speculative decoding, or KV transfer or offload. Recurrent GDN
+state uses the original cache layout.
 
 | Key | Default | Effect |
 | --- | --- | --- |
@@ -104,7 +105,7 @@ transfer or offload. Recurrent GDN state uses the original cache layout.
 | `downshift_watermark` | `0.85` | Scheduler KV pool utilization that can trigger downshift for an `auto` request. |
 | `min_downshift_tokens` | `1024` | Minimum resident token count for an eligible `auto` request. |
 | `trace` | `false` | Log the requested execution formats, completed attention layer counts for each format, and the count of layers that converted resident KV. |
-| `graph_decode` | `false` | Opt in to ACL Graph replay for fixed-page pure-BF16 single-token decode batches of at most 16 requests. Relaxes the `--enforce-eager` requirement; prefill, mixed formats, resident conversion, packed pages and shape mismatches still fall back to eager. Requires `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` to capture decode graphs. |
+| `graph_decode` | `false` | Opt in to ACL Graph replay for fixed-page pure-BF16 single-token decode batches of at most 16 requests. Relaxes the `--enforce-eager` requirement and permits single-node TP=2 alongside TP=1; prefill, mixed formats, resident conversion, packed pages and shape mismatches still fall back to eager. Requires `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` to capture decode graphs. |
 
 ```bash
 vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \

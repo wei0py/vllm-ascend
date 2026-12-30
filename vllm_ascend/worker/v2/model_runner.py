@@ -938,11 +938,14 @@ class NPUModelRunner(GPUModelRunner):
                     else:
                         self._mixed_kv_graph_fallbacks = getattr(self, "_mixed_kv_graph_fallbacks", 0) + 1
                     if self.ascend_config.mixed_kv_cache_config.trace:
+                        tp_rank, tp_world_size = self._mixed_kv_trace_parallel_rank()
                         logger.info(
                             "mixed_kv_forward %s",
                             json.dumps(
                                 {
                                     "id": self._mixed_kv_forward_id,
+                                    "tp_rank": tp_rank,
+                                    "tp_world_size": tp_world_size,
                                     "requests": step.request_ids,
                                     "decode": step.decode_request_ids,
                                     "formats": step.formats,
@@ -1095,6 +1098,16 @@ class NPUModelRunner(GPUModelRunner):
             getattr(self, "_cow_page_views", None),
         ):
             super().update_requests(scheduler_output)
+
+    def _mixed_kv_trace_parallel_rank(self) -> tuple[int, int]:
+        """Return (TP rank, TP size) for trace correlation without failing CPU tests."""
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            group = get_tp_group()
+            return int(group.rank_in_group), int(group.world_size)
+        except Exception:
+            return 0, 1
 
     def _mixed_kv_graph_fallback_reason(
         self,
