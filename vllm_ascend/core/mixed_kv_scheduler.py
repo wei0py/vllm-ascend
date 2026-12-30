@@ -103,24 +103,28 @@ class MixedKVScheduler(Scheduler):
         if not output.num_scheduled_tokens:
             return output
 
-        computed = {entry.req_id: entry.num_computed_tokens for entry in output.scheduled_new_reqs}
-        cached = output.scheduled_cached_reqs
-        computed.update(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
-        under_pressure = self.kv_cache_manager.usage >= self.mixed_kv.downshift_watermark
         formats = {}
+        computed = None
+        under_pressure = None
         for request_id in output.num_scheduled_tokens:
             requested = request_precision(self.requests[request_id].sampling_params)
+            if requested != "auto":
+                formats[request_id] = (requested, False)
+                continue
+            if computed is None:
+                computed = {entry.req_id: entry.num_computed_tokens for entry in output.scheduled_new_reqs}
+                cached = output.scheduled_cached_reqs
+                computed.update(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+                under_pressure = self.kv_cache_manager.usage >= self.mixed_kv.downshift_watermark
             convert = False
-            effective = requested
-            if requested == "auto":
-                if request_id in self.downshifted_requests:
-                    effective = "int8"
-                elif under_pressure and computed[request_id] >= self.mixed_kv.min_downshift_tokens:
-                    effective = "int8"
-                    convert = computed[request_id] > 0
-                    self.downshifted_requests.add(request_id)
-                else:
-                    effective = "bf16"
+            if request_id in self.downshifted_requests:
+                effective = "int8"
+            elif under_pressure and computed[request_id] >= self.mixed_kv.min_downshift_tokens:
+                effective = "int8"
+                convert = computed[request_id] > 0
+                self.downshifted_requests.add(request_id)
+            else:
+                effective = "bf16"
             formats[request_id] = (effective, convert)
         output.kv_cache_request_formats = formats
         return output
