@@ -199,6 +199,9 @@ class NPUModelRunner(GPUModelRunner):
         self._mixed_kv_pending_graph_reason: str | None = None
         self._mixed_kv_graph_replays = 0
         self._mixed_kv_graph_fallbacks = 0
+        self._mixed_kv_graph_format = "bf16"
+        self._native_c8_graph_ready = False
+        self._mixed_kv_expected_attention_layers_count = 0
         self._packed_kv_addresses: torch.Tensor | None = None
         self._packed_kv_attention_group_id: int | None = None
         self._mixed_kv_layouts = NativeC8Layouts()
@@ -649,15 +652,42 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
-            if (
-                self.ascend_config.mixed_kv_cache_config.enabled
-                and self.ascend_config.mixed_kv_cache_config.native_int8_decode
-            ):
+            mixed_cfg = self.ascend_config.mixed_kv_cache_config
+            self._mixed_kv_expected_attention_layers_count = sum(
+                len(group.layer_names)
+                for group in kv_cache_config.kv_cache_groups
+                if group.manager_cls is FullAttentionManager
+            )
+            if mixed_cfg.enabled and mixed_cfg.native_int8_decode:
                 from vllm_ascend.attention.mixed_kv import prewarm_native_c8_layers
 
                 prewarm_native_c8_layers(
                     self.compilation_config.static_forward_context, self.max_num_reqs, self.max_num_tokens
                 )
+            self._native_c8_graph_ready = False
+            if (
+                mixed_cfg.enabled
+                and mixed_cfg.graph_decode
+                and mixed_cfg.native_int8_decode
+                and mixed_cfg.native_int8_graph
+            ):
+                from vllm_ascend.attention.mixed_kv import native_c8_graph_availability
+
+                ok, reason, ready = native_c8_graph_availability(self.compilation_config.static_forward_context)
+                if ok and ready != self._mixed_kv_expected_attention_layers_count:
+                    ok = False
+                    reason = "native_c8_graph_layer_count_mismatch"
+                self._native_c8_graph_ready = bool(ok)
+                if not ok:
+                    logger.warning(
+                        "Native INT8 graph replay unavailable (%s); falling back to A1 eager.",
+                        reason,
+                    )
+                else:
+                    logger.info(
+                        "Native INT8 graph replay ready for %d full-attention layers.",
+                        ready,
+                    )
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -943,7 +973,11 @@ class NPUModelRunner(GPUModelRunner):
                 if mixed_enabled:
                     step = active_mixed_kv_step.get()
                 if mixed_enabled and step is not None:
-                    if (step.uses_quantized_kv or step.packed is not None) and not step.attention_layers:
+                    if (
+                        not step.graph_replayed
+                        and (step.uses_quantized_kv or step.packed is not None)
+                        and not step.attention_layers
+                    ):
                         raise RuntimeError("The configured backend did not execute mixed KV attention.")
                     step.commit_native_layouts()
                     if self.ascend_config.mixed_kv_cache_config.native_int8_capture_file:
@@ -962,13 +996,32 @@ class NPUModelRunner(GPUModelRunner):
                     if step.graph_replayed:
                         self._mixed_kv_graph_replays = getattr(self, "_mixed_kv_graph_replays", 0) + 1
                         # A replayed graph does not execute the Python attention
-                        # forward, so record the captured BF16 full-attention layers.
-                        if step.attention_layers == 0 and expected_attention_layers:
-                            step.attention_layers = expected_attention_layers
-                            if step.executed_formats is not None:
-                                step.executed_formats.setdefault("bf16", expected_attention_layers)
-                            if step.fia_calls == 0:
-                                step.fia_calls = expected_attention_layers
+                        # forward. Fill trace counts from the validated captured
+                        # graph format/task list rather than claiming eager work.
+                        if step.graph_format == "int8":
+                            if expected_attention_layers and step.native_c8_graph_layers == 0:
+                                reqs = len(step.request_ids)
+                                step.attention_layers = step.attention_layers or expected_attention_layers
+                                if step.executed_formats is not None:
+                                    step.executed_formats.setdefault("int8", expected_attention_layers)
+                                if step.fia_calls == 0:
+                                    step.fia_calls = expected_attention_layers
+                                step.native_c8_graph_layers = expected_attention_layers
+                                step.native_c8_layers = max(step.native_c8_layers, expected_attention_layers)
+                                step.native_c8_decode_layers = max(
+                                    step.native_c8_decode_layers, expected_attention_layers
+                                )
+                                step.native_c8_native_fia_calls += expected_attention_layers
+                                step.native_c8_total_request_layers += expected_attention_layers * reqs
+                                step.native_c8_direct_request_layers += expected_attention_layers * reqs
+                                step.native_c8_fast = True
+                        else:
+                            if step.attention_layers == 0 and expected_attention_layers:
+                                step.attention_layers = expected_attention_layers
+                                if step.executed_formats is not None:
+                                    step.executed_formats.setdefault("bf16", expected_attention_layers)
+                                if step.fia_calls == 0:
+                                    step.fia_calls = expected_attention_layers
                     else:
                         self._mixed_kv_graph_fallbacks = getattr(self, "_mixed_kv_graph_fallbacks", 0) + 1
                     if self.ascend_config.mixed_kv_cache_config.trace:
@@ -990,6 +1043,8 @@ class NPUModelRunner(GPUModelRunner):
                                     "fia_calls": step.fia_calls,
                                     "graph_replayed": step.graph_replayed,
                                     "graph_fallback_reason": step.graph_fallback_reason,
+                                    "graph_format": step.graph_format,
+                                    "native_c8_graph_layers": step.native_c8_graph_layers,
                                     "graph_replays": getattr(self, "_mixed_kv_graph_replays", 0),
                                     "graph_fallbacks": getattr(self, "_mixed_kv_graph_fallbacks", 0),
                                     "fused_kv_layers": step.fused_kv_layers,
@@ -1229,6 +1284,7 @@ class NPUModelRunner(GPUModelRunner):
             int(tokens) != 1 for tokens in batch_state.num_scheduled_tokens
         ):
             return "non_single_token_decode"
+        precisions: set[str] = set()
         for req_id in req_ids:
             decision = formats.get(req_id)
             if decision is None:
@@ -1236,15 +1292,74 @@ class NPUModelRunner(GPUModelRunner):
             precision, convert = decision
             if convert:
                 return "resident_conversion"
-            if precision != "bf16":
-                return "mixed_formats"
-        return None
+            precisions.add(precision)
+        if len(precisions) > 1:
+            return "mixed_formats"
+        if precisions == {"bf16"}:
+            return None
+        if precisions != {"int8"}:
+            return "mixed_formats"
+        if not mixed.native_int8_graph:
+            return "native_int8_graph_disabled"
+        local_reason: str | None = None
+        if not getattr(self, "_native_c8_graph_ready", False):
+            local_reason = "native_c8_graph_unavailable"
+        if local_reason is None:
+            for req_id in req_ids:
+                if self._mixed_kv_layouts.layout(req_id) != "native":
+                    local_reason = "native_c8_graph_layout_mismatch"
+                    break
+        if local_reason is None and not self._mixed_kv_native_c8_graph_supports(len(req_ids)):
+            local_reason = "native_c8_graph_unavailable"
+        # Every TP rank must agree before model execution. If any rank is
+        # missing a valid captured graph or local parameters, all ranks fall
+        # back to A1 eager together.
+        if not self._native_c8_graph_all_ranks_ok(local_reason is None):
+            return local_reason or "native_c8_graph_peer_unavailable"
+        return local_reason
+
+    def _native_c8_graph_all_ranks_ok(self, local_ok: bool) -> bool:
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            group = get_tp_group()
+            world = int(group.world_size)
+            if world <= 1:
+                return local_ok
+            flag = torch.tensor([1.0 if local_ok else 0.0], dtype=torch.float32, device=self.device)
+            reduced = group.all_reduce(flag)
+            return float(reduced.item()) >= float(world)
+        except Exception:
+            return local_ok
+
+    def _mixed_kv_native_c8_graph_supports(self, req_count: int) -> bool:
+        manager = getattr(self, "cudagraph_manager", None)
+        validate = getattr(manager, "_native_c8_graph_descriptor_valid", None)
+        graphs = getattr(manager, "native_c8_graphs", None)
+        if validate is None or graphs is None:
+            return False
+        candidates = [
+            desc
+            for desc in graphs
+            if desc.cg_mode == CUDAGraphMode.FULL
+            and desc.uniform_token_count == 1
+            and desc.num_reqs is not None
+            and desc.num_reqs >= req_count
+        ]
+        return any(validate(desc) for desc in candidates)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         if not dummy_run and batch_state is not None:
             mixed = getattr(self.ascend_config, "mixed_kv_cache_config", None)
             if mixed is not None and mixed.enabled and mixed.graph_decode:
+                graph_format = "bf16"
+                decision_map = scheduler_output.kv_cache_request_formats
+                if decision_map and batch_state.req_ids and all(
+                    decision_map.get(req_id) == ("int8", False) for req_id in batch_state.req_ids
+                ):
+                    graph_format = "int8"
+                self._mixed_kv_graph_format = graph_format
                 reason = self._mixed_kv_graph_fallback_reason(scheduler_output, batch_state)
                 self._mixed_kv_pending_graph_reason = reason
                 if reason is not None and batch_state.decode_graph_eligible:
@@ -1259,6 +1374,7 @@ class NPUModelRunner(GPUModelRunner):
                         False,
                     )
             else:
+                self._mixed_kv_graph_format = "bf16"
                 self._mixed_kv_pending_graph_reason = (
                     "graph_decode_disabled"
                     if mixed is not None and mixed.enabled
@@ -1693,6 +1809,7 @@ class NPUModelRunner(GPUModelRunner):
                     paged_qdq=mixed.paged_qdq,
                     graph_replayed=graph_replayed,
                     graph_fallback_reason=graph_fallback_reason,
+                    graph_format=getattr(self, "_mixed_kv_graph_format", "bf16"),
                     layout_registry=self._mixed_kv_layouts,
                     expected_attention_layers=sum(
                         len(group.layer_names)

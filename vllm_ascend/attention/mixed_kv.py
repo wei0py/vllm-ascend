@@ -19,10 +19,28 @@ from vllm_ascend.attention.native_c8_calibration import (
     shard_layer_entry,
     validate_calibration_document,
 )
+from vllm_ascend.compilation.updatable_graph import get_active_graph, register_task
 from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, units_for_precision
 
 READ_TILE = 16
 GATHER_OUTPUT_SENTINEL = 12352.0
+
+# Set by the ACL graph manager during the second (native INT8) capture pass.
+# "int8" selects the graph-capturable fixed-page INT8 decode path; None keeps
+# the normal eager/BF16 behavior.
+mixed_kv_capture_format: ContextVar[str | None] = ContextVar("mixed_kv_capture_format", default=None)
+
+
+def set_mixed_kv_capture_format(value: str | None):
+    return mixed_kv_capture_format.set(value)
+
+
+def reset_mixed_kv_capture_format(token) -> None:
+    mixed_kv_capture_format.reset(token)
+
+
+def get_mixed_kv_capture_format() -> str | None:
+    return mixed_kv_capture_format.get()
 
 
 @dataclass
@@ -218,6 +236,8 @@ class MixedKVStep:
     fused_qdq_layers: int = 0
     graph_replayed: bool = False
     graph_fallback_reason: str | None = None
+    graph_format: str = "bf16"
+    native_c8_graph_layers: int = 0
     native_c8_plans: dict[tuple, "NativeC8Plan | None"] = field(default_factory=dict)
     native_c8_layers: int = 0
     native_c8_decode_layers: int = 0
@@ -1175,6 +1195,26 @@ def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int 
             continue
         pages, kernel_block_size = info
         device = caches[0].device
+        impl._native_c8_kernel_block_size = kernel_block_size
+        calibration_path = _native_c8_calibration_file(impl)
+        fixed_available = (
+            calibration_path is not None and getattr(impl, "_native_c8_fixed_scales_cpu", None) is not None
+        )
+        if fixed_available and getattr(impl, "_native_c8_calibration_unavailable_reason", None) is None:
+            if getattr(impl, "_native_c8_scales", None) is None:
+                try:
+                    dummy = torch.empty(
+                        (0, impl.num_kv_heads, impl.head_size), dtype=torch.bfloat16, device=device
+                    )
+                    _native_c8_scales(impl, dummy, dummy)
+                except Exception:
+                    impl._native_c8_calibration_unavailable_reason = "fixed_calibration_invalid"
+        impl._native_c8_graph_ready = bool(
+            fixed_available
+            and getattr(impl, "_native_c8_scales", None) is not None
+            and getattr(impl, "_native_c8_calibration_unavailable_reason", None) is None
+            and getattr(impl, "_native_c8_pages_cache", None) is not None
+        )
         if not warmed_calibration:
             try:
                 dummy = torch.zeros(
@@ -1291,6 +1331,38 @@ def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int 
                 warmed_prefill = True
             except Exception:
                 pass
+
+
+def native_c8_graph_availability(layers) -> tuple[bool, str | None, int]:
+    """Return whether every native INT8 attention layer can capture replay graphs."""
+    ready = 0
+    reasons: list[str] = []
+    for layer in layers.values():
+        impl = getattr(layer, "impl", None)
+        if impl is None or not getattr(impl, "mixed_kv_enabled", False):
+            continue
+        if not _native_c8_config_enabled(impl):
+            continue
+        if not _native_c8_calibration_file(impl):
+            reasons.append("native_c8_graph_fixed_calibration_required")
+            continue
+        unavailable = getattr(impl, "_native_c8_calibration_unavailable_reason", None)
+        if unavailable:
+            reasons.append(str(unavailable))
+            continue
+        if (
+            not getattr(impl, "_native_c8_graph_ready", False)
+            or getattr(impl, "_native_c8_pages_cache", None) is None
+            or getattr(impl, "_native_c8_scales", None) is None
+        ):
+            reasons.append("native_c8_graph_pages_or_scales_unavailable")
+            continue
+        ready += 1
+    if reasons:
+        return False, sorted(set(reasons))[0], ready
+    if ready == 0:
+        return False, "native_c8_graph_no_native_layers", 0
+    return True, None, ready
 
 
 def _native_c8_build_scales(k_scale: torch.Tensor, v_scale: torch.Tensor) -> NativeC8Scales:
@@ -1549,6 +1621,167 @@ def _native_c8_write(impl, plan: NativeC8Plan, key_rows: torch.Tensor, value_row
         p0,
         p1,
     )
+
+def _native_c8_graph_write(
+    slots: torch.Tensor,
+    key_rows: torch.Tensor,
+    value_rows: torch.Tensor,
+    pages,
+    scales: NativeC8Scales,
+) -> None:
+    """Graph-capturable static-scale INT8 quantize and ND page scatter.
+
+    Uses only fixed-shape PyTorch ops on persistent pages and a persistent
+    slot-mapping pointer. Padding rows use PAD_SLOT_ID (-1) and are redirected
+    to reserved null page 0, whose output is never consumed.
+    """
+    tokens = key_rows.shape[0]
+    heads = int(scales.k_inv.shape[0])
+    head_size = int(scales.k_inv.shape[1])
+    width = heads * head_size
+    key_scale = scales.k_inv.reshape(heads, head_size)
+    key_offset = scales.k_offset.reshape(heads, head_size)
+    value_scale = scales.v_inv.reshape(heads, head_size)
+    value_offset = scales.v_offset.reshape(heads, head_size)
+    key_q = torch.clamp(torch.round(key_rows.float() * key_scale + key_offset), -128.0, 127.0).to(torch.int8)
+    value_q = torch.clamp(torch.round(value_rows.float() * value_scale + value_offset), -128.0, 127.0).to(torch.int8)
+    safe_slots = slots.clamp_min(0).to(torch.int64)
+    pages[0].reshape(-1, width).index_copy_(0, safe_slots, key_q.reshape(tokens, width))
+    pages[1].reshape(-1, width).index_copy_(0, safe_slots, value_q.reshape(tokens, width))
+
+
+@dataclass(frozen=True)
+class NativeC8GraphParamProvider:
+    """Resolve dynamic BNSD FIA operands from the current step metadata."""
+
+    layer_name: str | None
+    batch_size: int
+
+    def resolve(self, attn_metadata) -> dict:
+        meta = attn_metadata[self.layer_name]
+        seq_lens = list(meta.seq_lens_list)
+        if len(seq_lens) < self.batch_size:
+            seq_lens = seq_lens + [1] * (self.batch_size - len(seq_lens))
+        elif len(seq_lens) > self.batch_size:
+            seq_lens = seq_lens[: self.batch_size]
+        block_table = meta.block_tables
+        if block_table is not None and block_table.shape[0] > self.batch_size:
+            block_table = block_table[: self.batch_size]
+        return {"actual_seq_lengths_kv": seq_lens, "block_table": block_table}
+
+
+def make_native_c8_capture_step(metadata) -> MixedKVStep:
+    """Build a temporary native INT8 step for graph-capture warmup forwards."""
+    query_ends = list(getattr(metadata, "actual_seq_lengths_q", None) or ())
+    count = len(query_ends) or len(getattr(metadata, "seq_lens_list", None) or ())
+    request_ids = tuple(f"native-c8-capture-{index}" for index in range(max(count, 1)))
+    formats = {request_id: ("int8", False) for request_id in request_ids}
+    return MixedKVStep(
+        request_ids,
+        formats,
+        request_ids,
+        optimize_decode=False,
+        fuse_decode_kv=False,
+        fuse_decode_kv_write=False,
+        fuse_decode_int8_wide=False,
+        verify_fused_decode_kv=False,
+        paged_qdq=False,
+        layout_registry=NativeC8Layouts(),
+    )
+
+
+def forward_native_c8_graph_capture(impl, query, key, value, kv_cache, metadata, output):
+    """Capture one native INT8 decode attention layer into an ACL graph.
+
+    The quantized write reads the persistent slot-mapping buffer in place, and
+    the BNSD FIA operand updates are registered with UpdatableGraph so later
+    replays see current sequence lengths and kernel page tables.
+    """
+    if key is None or value is None:
+        raise RuntimeError("Native INT8 graph decode requires current K/V rows.")
+    caches = tuple(kv_cache)
+    if impl.use_bnsd_kv_cache or len(caches) != 2:
+        raise RuntimeError("Native INT8 graph decode requires two ND cache tensors.")
+    if any(cache.ndim != 4 or cache.stride(-1) != 1 for cache in caches):
+        raise RuntimeError("Native INT8 graph decode requires four-dimensional ND caches.")
+    block_size = caches[0].shape[1]
+    pages, kernel_block_size = _native_c8_layer_pages(impl, caches, block_size)
+    if pages is None or kernel_block_size != 128:
+        raise RuntimeError("Native INT8 graph decode requires 128-token INT8 ND pages.")
+    scales = getattr(impl, "_native_c8_scales", None)
+    if scales is None:
+        raise RuntimeError("Native INT8 graph decode requires prepared fixed calibration scales.")
+    token_count = int(query.shape[0])
+    if token_count <= 0 or key.shape[0] < token_count or value.shape[0] < token_count:
+        raise RuntimeError("Native INT8 graph capture received an empty or mismatched batch.")
+    if output.shape[0] < token_count:
+        raise RuntimeError("Native INT8 graph capture output is shorter than the batch.")
+    slots = metadata.slot_mapping
+    if slots is None or slots.numel() < token_count:
+        raise RuntimeError("Native INT8 graph capture requires persistent slot mappings.")
+    key_rows = key[:token_count]
+    value_rows = value[:token_count]
+    query_rows = query[:token_count]
+    output_rows = output[:token_count]
+    if not key_rows.is_contiguous():
+        key_rows = key_rows.contiguous()
+    if not value_rows.is_contiguous():
+        value_rows = value_rows.contiguous()
+    if not query_rows.is_contiguous():
+        query_rows = query_rows.contiguous()
+    _native_c8_graph_write(slots[:token_count], key_rows, value_rows, pages, scales)
+    import torch_npu
+
+    seq_lens = list(metadata.seq_lens_list)
+    if len(seq_lens) < token_count:
+        seq_lens = seq_lens + [1] * (token_count - len(seq_lens))
+    elif len(seq_lens) > token_count:
+        seq_lens = seq_lens[:token_count]
+    block_table = metadata.block_tables
+    if block_table is not None and block_table.shape[0] > token_count:
+        block_table = block_table[:token_count]
+    softmax_lse = torch.empty(1, dtype=query_rows.dtype, device=query_rows.device)
+    kwargs = {
+        "query": query_rows.unsqueeze(2),
+        "key": pages[0],
+        "value": pages[1],
+        "key_antiquant_scale": scales.k_aq,
+        "value_antiquant_scale": scales.v_aq,
+        "block_table": block_table,
+        "actual_seq_lengths_kv": seq_lens,
+        "num_heads": impl.num_heads,
+        "num_key_value_heads": impl.num_kv_heads,
+        "input_layout": "BNSD",
+        "scale": impl.scale,
+        "block_size": kernel_block_size,
+        "antiquant_mode": 0,
+        "key_antiquant_mode": 0,
+        "value_antiquant_mode": 0,
+        "inner_precise": 1,
+        "sparse_mode": 0,
+        "out": [output_rows.unsqueeze(2), softmax_lse],
+    }
+    register_task(
+        torch_npu.npu_fused_infer_attention_score.out,
+        kwargs,
+        NativeC8GraphParamProvider(impl._layer_name, token_count),
+    )
+    graph = get_active_graph()
+    if graph is not None:
+        info = getattr(graph, "native_c8_capture_info", None)
+        if info is None:
+            info = {
+                "format": "int8",
+                "layers": set(),
+                "write_calls": 0,
+                "fia_tasks": 0,
+            }
+            graph.native_c8_capture_info = info
+        info["layers"].add(str(impl._layer_name))
+        info["write_calls"] += 1
+        info["fia_tasks"] += 1
+    return output
+
 
 def _native_c8_dequant_decode_kv(
     plan: NativeC8Plan,

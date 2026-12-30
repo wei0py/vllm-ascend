@@ -684,6 +684,10 @@ class MixedKVCacheConfig:
     # Opt-in ACL Graph replay for eligible fixed-page pure-BF16 decode batches.
     # Disabled by default; any unsupported batch falls back to eager mixed KV.
     graph_decode: bool = False
+    # Opt-in ACL Graph replay for fixed-page pure native INT8 single-token
+    # decode batches. Requires graph_decode and native_int8_decode; unsupported
+    # batches and missing/failed graphs fall back to the native eager path.
+    native_int8_graph: bool = False
 
     @model_validator(mode="after")
     def _validate_decode_paths(self):
@@ -703,6 +707,8 @@ class MixedKVCacheConfig:
             raise ValueError("native_int8_calibration_file requires native_int8_decode.")
         if self.native_int8_capture_file is not None and not self.native_int8_decode:
             raise ValueError("native_int8_capture_file requires native_int8_decode.")
+        if self.native_int8_graph and not (self.graph_decode and self.native_int8_decode):
+            raise ValueError("native_int8_graph requires graph_decode and native_int8_decode.")
         return self
 
 

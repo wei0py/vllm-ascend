@@ -50,7 +50,10 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mixed_kv import (
     active_mixed_kv_step,
     forward_mixed_kv,
+    forward_native_c8_graph_capture,
     forward_packed_warmup,
+    get_mixed_kv_capture_format,
+    make_native_c8_capture_step,
     prepare_paged_qdq,
 )
 from vllm_ascend.attention.paged_c8 import c8_nz_view, decode_paged_c8, quantize_c8_rows, write_c8_pages
@@ -1494,6 +1497,22 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+        capture_format = get_mixed_kv_capture_format() if self.mixed_kv_enabled else None
+        if capture_format == "int8":
+            if (
+                self.attn_type != AttentionType.DECODER
+                or self.kv_sharing_target_layer_name is not None
+                or self.sliding_window is not None
+                or self.alibi_slopes is not None
+                or self.sinks is not None
+            ):
+                raise ValueError("Mixed KV requires full causal attention with a dedicated cache.")
+            if _EXTRA_CTX.capturing:
+                return forward_native_c8_graph_capture(
+                    self, query, key, value, kv_cache, attn_metadata, output
+                )
+            step = make_native_c8_capture_step(attn_metadata)
+            return forward_mixed_kv(self, step, query, key, value, kv_cache, attn_metadata, output)
         step = active_mixed_kv_step.get() if self.mixed_kv_enabled else None
         if step is not None and (step.uses_quantized_kv or step.packed is not None):
             if (

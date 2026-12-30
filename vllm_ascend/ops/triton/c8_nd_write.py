@@ -44,29 +44,33 @@ if HAS_TRITON:
         cols = tl.arange(0, HEAD_SIZE)
         for token in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
             slot = tl.load(slots_ptr + token).to(tl.int64)
-            dest = (slot // BLOCK_SIZE) * PAGE_STRIDE + (slot % BLOCK_SIZE) * TOKEN_STRIDE
-            scale = heads[:, None] * SCALE_HEAD_STRIDE + cols[None, :]
-            key = tl.load(
-                key_ptr + token * KEY_TOKEN_STRIDE + heads[:, None] * KEY_HEAD_STRIDE + cols[None, :]
-            ).to(tl.float32)
-            value = tl.load(
-                value_ptr + token * VALUE_TOKEN_STRIDE + heads[:, None] * VALUE_HEAD_STRIDE + cols[None, :]
-            ).to(tl.float32)
-            key_q = tl.extra.cann.libdevice.nearbyint(
-                key * tl.load(key_scale_ptr + scale).to(tl.float32) + tl.load(key_offset_ptr + scale).to(tl.float32)
-            )
-            value_q = tl.extra.cann.libdevice.nearbyint(
-                value * tl.load(value_scale_ptr + scale).to(tl.float32)
-                + tl.load(value_offset_ptr + scale).to(tl.float32)
-            )
-            tl.store(
-                key_cache_ptr + dest + heads[:, None] * HEAD_SIZE + cols[None, :],
-                tl.minimum(tl.maximum(key_q, -128.0), 127.0).to(tl.int8),
-            )
-            tl.store(
-                value_cache_ptr + dest + heads[:, None] * HEAD_SIZE + cols[None, :],
-                tl.minimum(tl.maximum(value_q, -128.0), 127.0).to(tl.int8),
-            )
+            # Padding rows carry PAD_SLOT_ID (-1) during full graph capture and
+            # replay; they have no physical destination and must not be stored.
+            if slot >= 0:
+                dest = (slot // BLOCK_SIZE) * PAGE_STRIDE + (slot % BLOCK_SIZE) * TOKEN_STRIDE
+                scale = heads[:, None] * SCALE_HEAD_STRIDE + cols[None, :]
+                key = tl.load(
+                    key_ptr + token * KEY_TOKEN_STRIDE + heads[:, None] * KEY_HEAD_STRIDE + cols[None, :]
+                ).to(tl.float32)
+                value = tl.load(
+                    value_ptr + token * VALUE_TOKEN_STRIDE + heads[:, None] * VALUE_HEAD_STRIDE + cols[None, :]
+                ).to(tl.float32)
+                key_q = tl.extra.cann.libdevice.nearbyint(
+                    key * tl.load(key_scale_ptr + scale).to(tl.float32)
+                    + tl.load(key_offset_ptr + scale).to(tl.float32)
+                )
+                value_q = tl.extra.cann.libdevice.nearbyint(
+                    value * tl.load(value_scale_ptr + scale).to(tl.float32)
+                    + tl.load(value_offset_ptr + scale).to(tl.float32)
+                )
+                tl.store(
+                    key_cache_ptr + dest + heads[:, None] * HEAD_SIZE + cols[None, :],
+                    tl.minimum(tl.maximum(key_q, -128.0), 127.0).to(tl.int8),
+                )
+                tl.store(
+                    value_cache_ptr + dest + heads[:, None] * HEAD_SIZE + cols[None, :],
+                    tl.minimum(tl.maximum(value_q, -128.0), 127.0).to(tl.int8),
+                )
 
 
 def _scale_rows(scale: torch.Tensor, heads: int, head_size: int) -> torch.Tensor:
@@ -111,6 +115,11 @@ def quantize_write_c8_nd_pages(
     key_off = _scale_rows(key_offset, heads, head_size)
     value_off = _scale_rows(value_offset, heads, head_size)
     if not (HAS_TRITON and key.device.type == "npu" and key_pages.device.type == "npu"):
+        valid = slots[:tokens] >= 0
+        if not bool(valid.all()):
+            slots = slots[:tokens][valid]
+            key = key[valid]
+            value = value[valid]
         write_c8_nd_pages(
             quantize_c8_rows(key, key_inv, key_off),
             quantize_c8_rows(value, value_inv, value_off),

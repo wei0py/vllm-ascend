@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from vllm.v1.worker.gpu.model_runner import BatchReqState
+
+from vllm_ascend.ascend_config import MixedKVCacheConfig
+from vllm_ascend.attention.mixed_kv import (
+    NativeC8GraphParamProvider,
+    _native_c8_graph_write,
+)
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+def _runner(*, native_int8_graph: bool = True, ready: bool = True):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(
+        mixed_kv_cache_config=MixedKVCacheConfig(
+            enabled=True,
+            graph_decode=True,
+            native_int8_decode=True,
+            native_int8_graph=native_int8_graph,
+        )
+    )
+    runner.vllm_config = SimpleNamespace(attention_config=None)
+    runner.pcp_manager = None
+    runner._target_uses_flashmla = False
+    runner._mixed_kv_pending_graph_reason = None
+    runner._native_c8_graph_ready = ready
+    runner._mixed_kv_layouts = SimpleNamespace(layout=lambda _rid: "native")
+    runner._mixed_kv_native_c8_graph_supports = lambda _count: True
+    runner._native_c8_graph_all_ranks_ok = lambda ok: ok
+    return runner
+
+
+def _batch_state(req_ids, formats, *, has_prefill=False):
+    scheduled = np.ones(len(req_ids), dtype=np.int32)
+    return BatchReqState(
+        req_ids=list(req_ids),
+        num_scheduled_tokens=scheduled,
+        num_tokens=len(req_ids),
+        num_draft_tokens_np=None,
+        idx_mapping_np=np.arange(len(req_ids), dtype=np.intp),
+        prefill_len_np=np.ones(len(req_ids), dtype=np.int32),
+        num_computed_prefill_tokens_np=np.ones(len(req_ids), dtype=np.int32),
+        is_prefilling_np=np.full(len(req_ids), has_prefill, dtype=bool),
+        max_seq_len_np=None,
+        has_prefill=has_prefill,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=True,
+    ), SimpleNamespace(kv_cache_request_formats=formats, kv_cache_packed_metadata=None)
+
+
+def test_native_int8_graph_config_requires_graph_and_native_decode():
+    with pytest.raises(ValueError, match="native_int8_graph requires"):
+        MixedKVCacheConfig(native_int8_graph=True)
+    with pytest.raises(ValueError, match="native_int8_graph requires"):
+        MixedKVCacheConfig(graph_decode=True, native_int8_graph=True)
+    with pytest.raises(ValueError, match="native_int8_graph requires"):
+        MixedKVCacheConfig(native_int8_decode=True, native_int8_graph=True)
+    cfg = MixedKVCacheConfig(
+        enabled=True, graph_decode=True, native_int8_decode=True, native_int8_graph=True
+    )
+    assert cfg.native_int8_graph is True
+
+
+def test_native_c8_graph_param_provider_normalizes_lengths_and_table():
+    metadata = {
+        "layer": SimpleNamespace(
+            seq_lens_list=[11, 12],
+            block_tables=torch.arange(8, dtype=torch.int32).reshape(4, 2),
+        )
+    }
+    provider = NativeC8GraphParamProvider("layer", 4)
+    params = provider.resolve(metadata)
+    assert params["actual_seq_lengths_kv"] == [11, 12, 1, 1]
+    assert params["block_table"].shape == (4, 2)
+    assert params["block_table"][0].tolist() == [0, 1]
+
+    metadata["layer"].seq_lens_list = [21, 22, 23]
+    metadata["layer"].block_tables = torch.arange(6, dtype=torch.int32).reshape(3, 2)
+    provider2 = NativeC8GraphParamProvider("layer", 2)
+    params2 = provider2.resolve(metadata)
+    assert params2["actual_seq_lengths_kv"] == [21, 22]
+    assert params2["block_table"].shape == (2, 2)
+
+
+def test_native_c8_graph_write_matches_reference_and_maps_padding_to_null_page():
+    torch.manual_seed(7)
+    tokens, heads, head_size, block = 4, 2, 8, 128
+    width = heads * head_size
+    pages = tuple(torch.zeros((3, block, width), dtype=torch.int8) for _ in range(2))
+    key = torch.randn((tokens, heads, head_size), dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    slots = torch.tensor([130, -1, 5, 260], dtype=torch.int32)
+    inv = torch.full((heads, head_size), 4.0, dtype=torch.bfloat16)
+    offset = torch.zeros((heads, head_size), dtype=torch.bfloat16)
+    scales = SimpleNamespace(k_inv=inv, k_offset=offset, v_inv=inv, v_offset=offset)
+
+    _native_c8_graph_write(slots, key, value, pages, scales)
+
+    def quantize(data):
+        return torch.clamp(torch.round(data.float() * inv.float() + offset.float()), -128.0, 127.0).to(torch.int8)
+
+    expected_k = torch.zeros((3 * block, width), dtype=torch.int8)
+    expected_v = torch.zeros((3 * block, width), dtype=torch.int8)
+    qk = quantize(key).reshape(tokens, width)
+    qv = quantize(value).reshape(tokens, width)
+    for row, slot in enumerate(slots.tolist()):
+        dest = 0 if slot < 0 else slot
+        expected_k[dest] = qk[row]
+        expected_v[dest] = qv[row]
+    assert torch.equal(pages[0].reshape(-1, width), expected_k)
+    assert torch.equal(pages[1].reshape(-1, width), expected_v)
+    assert torch.equal(pages[0].reshape(-1, width)[0], qk[1])
+
+
+def test_fallback_reason_native_int8_graph_guards(monkeypatch):
+    req_ids = ["a", "b"]
+    formats = {rid: ("int8", False) for rid in req_ids}
+    state, output = _batch_state(req_ids, formats)
+    runner = _runner()
+    assert runner._mixed_kv_graph_fallback_reason(output, state) is None
+
+    runner_off = _runner(native_int8_graph=False)
+    assert runner_off._mixed_kv_graph_fallback_reason(output, state) == "native_int8_graph_disabled"
+
+    runner_not_ready = _runner(ready=False)
+    assert runner_not_ready._mixed_kv_graph_fallback_reason(output, state) == "native_c8_graph_unavailable"
+
+    runner_legacy = _runner()
+    runner_legacy._mixed_kv_layouts = SimpleNamespace(layout=lambda rid: "legacy" if rid == "b" else "native")
+    assert runner_legacy._mixed_kv_graph_fallback_reason(output, state) == "native_c8_graph_layout_mismatch"
+
+    runner_mixed = _runner()
+    mixed_formats = {"a": ("int8", False), "b": ("bf16", False)}
+    mixed_state, mixed_output = _batch_state(req_ids, mixed_formats)
+    assert runner_mixed._mixed_kv_graph_fallback_reason(mixed_output, mixed_state) == "mixed_formats"
+
+    runner_peer = _runner()
+    runner_peer._native_c8_graph_all_ranks_ok = lambda ok: False
+    assert runner_peer._mixed_kv_graph_fallback_reason(output, state) == "native_c8_graph_peer_unavailable"
