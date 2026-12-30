@@ -1562,45 +1562,55 @@ class NPUModelRunner(GPUModelRunner):
                     formats = dict.fromkeys(req_ids, ("bf16", False))
                 else:
                     raise RuntimeError("The scheduler did not dispatch KV format decisions for this batch.")
-            decode_ids = tuple(
-                request_id
-                for request_id, is_prefill in zip(req_ids, batch.is_prefilling_np, strict=True)
-                if not is_prefill
-            )
             mixed = self.ascend_config.mixed_kv_cache_config
-            pending_reason = getattr(self, "_mixed_kv_pending_graph_reason", None)
-            if not mixed.graph_decode:
-                graph_replayed, graph_fallback_reason = False, "graph_decode_disabled"
-            elif pending_reason is not None:
-                graph_replayed, graph_fallback_reason = False, pending_reason
-            elif batch_desc.cg_mode == CUDAGraphMode.FULL:
-                graph_replayed, graph_fallback_reason = True, None
-            else:
-                graph_replayed, graph_fallback_reason = False, "shape_mismatch"
-            step = MixedKVStep(
-                req_ids,
-                formats,
-                decode_ids,
-                executed_formats={} if mixed.trace else None,
-                optimize_decode=mixed.optimize_decode,
-                fuse_decode_kv=mixed.fuse_decode_kv,
-                fuse_decode_kv_write=mixed.fuse_decode_kv_write,
-                fuse_decode_int8_wide=mixed.fuse_decode_int8_wide,
-                verify_fused_decode_kv=mixed.verify_fused_decode_kv,
-                paged_qdq=mixed.paged_qdq,
-                graph_replayed=graph_replayed,
-                graph_fallback_reason=graph_fallback_reason,
+            packed_step = self._packed_kv_addresses is not None
+            # Pure-BF16 fixed-page graph batches use the native attention path,
+            # so trace-off P1 steps do not need a per-step MixedKVStep object.
+            needs_step = (
+                mixed.trace
+                or packed_step
+                or not mixed.graph_decode
+                or any(precision != "bf16" or convert for precision, convert in formats.values())
             )
-            if self._packed_kv_addresses is not None:
-                packed_meta = scheduler_output.kv_cache_packed_metadata
-                if packed_meta is None:
-                    raise RuntimeError("The scheduler did not dispatch packed KV placement metadata.")
-                attention_id = self._packed_kv_attention_group_id
-                assert attention_id is not None
-                step.packed = prepare_packed_kv_step(
-                    self._packed_kv_addresses, packed_meta, self.kernel_block_sizes[attention_id]
+            if needs_step:
+                decode_ids = tuple(
+                    request_id
+                    for request_id, is_prefill in zip(req_ids, batch.is_prefilling_np, strict=True)
+                    if not is_prefill
                 )
-            active_mixed_kv_step.set(step)
+                pending_reason = getattr(self, "_mixed_kv_pending_graph_reason", None)
+                if not mixed.graph_decode:
+                    graph_replayed, graph_fallback_reason = False, "graph_decode_disabled"
+                elif pending_reason is not None:
+                    graph_replayed, graph_fallback_reason = False, pending_reason
+                elif batch_desc.cg_mode == CUDAGraphMode.FULL:
+                    graph_replayed, graph_fallback_reason = True, None
+                else:
+                    graph_replayed, graph_fallback_reason = False, "shape_mismatch"
+                step = MixedKVStep(
+                    req_ids,
+                    formats,
+                    decode_ids,
+                    executed_formats={} if mixed.trace else None,
+                    optimize_decode=mixed.optimize_decode,
+                    fuse_decode_kv=mixed.fuse_decode_kv,
+                    fuse_decode_kv_write=mixed.fuse_decode_kv_write,
+                    fuse_decode_int8_wide=mixed.fuse_decode_int8_wide,
+                    verify_fused_decode_kv=mixed.verify_fused_decode_kv,
+                    paged_qdq=mixed.paged_qdq,
+                    graph_replayed=graph_replayed,
+                    graph_fallback_reason=graph_fallback_reason,
+                )
+                if packed_step:
+                    packed_meta = scheduler_output.kv_cache_packed_metadata
+                    if packed_meta is None:
+                        raise RuntimeError("The scheduler did not dispatch packed KV placement metadata.")
+                    attention_id = self._packed_kv_attention_group_id
+                    assert attention_id is not None
+                    step.packed = prepare_packed_kv_step(
+                        self._packed_kv_addresses, packed_meta, self.kernel_block_sizes[attention_id]
+                    )
+                active_mixed_kv_step.set(step)
         return batch
 
     def _lmhead_tp_max_num_logits(self) -> int:
