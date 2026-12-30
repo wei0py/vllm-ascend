@@ -152,6 +152,60 @@ def validate_calibration_file(
     return (data if reason is None else None), reason
 
 
+def evaluate_holdout_calibration(
+    calibration: dict,
+    holdout: dict,
+    model_path: Any,
+    layers: dict[str, tuple[int, int]],
+) -> tuple[dict | None, str | None]:
+    """Measure per-layer scale saturation of frozen calibration on a held-out capture.
+
+    Both documents use the same ``amax * 1.25 / 127`` scale formula.  A held-out
+    channel exceeds the representable range of the frozen scale when its
+    held-out abs-max exceeds the calibration margin ``1.25 * calibration_abs_max``,
+    equivalently when the held-out scale is larger than ``1.25`` times the
+    frozen calibration scale.
+    """
+    reason = validate_calibration_document(calibration, model_path, layers)
+    if reason is not None:
+        return None, reason
+    # The holdout document must bind to the same model snapshot, but it only
+    # needs entries for the mixed-KV layers we evaluate.
+    reason = _validate_snapshot(holdout, model_path)
+    if reason is not None:
+        return None, reason
+    holdout_layers = holdout.get("layers") or {}
+    if not isinstance(holdout_layers, dict):
+        return None, "holdout_invalid"
+    report: dict[str, Any] = {"layers": {}, "saturation": {}}
+    peak_saturation = 0.0
+    for layer_name, (kv_heads, head_size) in layers.items():
+        calib_entry = (calibration.get("layers") or {}).get(layer_name)
+        holdout_entry = holdout_layers.get(layer_name)
+        reason = _validate_layer_entry(holdout_entry, kv_heads, head_size)
+        if reason is not None:
+            return None, reason.replace("fixed_calibration_", "holdout_")
+        layer_report: dict[str, Any] = {}
+        for key in ("k_scale", "v_scale"):
+            calib_scale = torch.tensor(calib_entry[key], dtype=torch.float32)
+            holdout_scale = torch.tensor(holdout_entry[key], dtype=torch.float32)
+            ratio = holdout_scale / calib_scale
+            saturated = int((ratio > SCALE_MULTIPLIER).sum().item())
+            channels = int(ratio.numel())
+            rate = saturated / channels if channels else 0.0
+            peak_saturation = max(peak_saturation, rate)
+            layer_report[key] = {
+                "channels": channels,
+                "saturated_channels": saturated,
+                "saturation_rate": rate,
+                "max_scale_ratio": float(ratio.max().item()) if channels else 0.0,
+                "mean_scale_ratio": float(ratio.mean().item()) if channels else 0.0,
+            }
+        report["layers"][layer_name] = layer_report
+    report["max_saturation_rate"] = peak_saturation
+    return report, None
+
+
 class NativeC8CalibrationCollector:
     """Accumulate per-layer K/V channel abs-max over native writes."""
 
@@ -248,6 +302,16 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Expected mixed-KV layer as name:kv_heads:head_size; repeat per layer.",
     )
+    validate.add_argument(
+        "--holdout-file",
+        help="Second frozen capture from a held-out prompt set for saturation validation.",
+    )
+    validate.add_argument(
+        "--max-saturation",
+        type=float,
+        default=0.05,
+        help="Maximum allowed fraction of saturated channels per layer and K/V (default 0.05).",
+    )
     args = parser.parse_args(argv)
     layers = _parse_layer_specs(args.layer)
     data, reason = validate_calibration_file(args.file, args.model, layers)
@@ -262,8 +326,20 @@ def main(argv: list[str] | None = None) -> int:
         result["sha256"] = hashlib.sha256(
             json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+    if data is not None and args.holdout_file:
+        holdout, holdout_reason = load_calibration_document(args.holdout_file)
+        if holdout is None:
+            reason = holdout_reason
+        else:
+            report, reason = evaluate_holdout_calibration(data, holdout, args.model, layers)
+            if report is not None:
+                result["holdout"] = report
+                if report["max_saturation_rate"] > args.max_saturation:
+                    reason = "holdout_saturation_exceeded"
+        result["ok"] = reason is None
+        result["reason"] = reason
     print(json.dumps(result, sort_keys=True))
-    return 0 if reason is None else 1
+    return 0 if result["ok"] else 1
 
 
 if __name__ == "__main__":

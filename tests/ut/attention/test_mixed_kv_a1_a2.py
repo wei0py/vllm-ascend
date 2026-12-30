@@ -992,3 +992,63 @@ def test_scheduler_failed_recving_preempts_running_request_for_recompute():
     assert scheduler.running == []
     assert scheduler.waiting.items == [request]
     assert scheduler.reset_preempted_req_ids == {"r1"}
+
+
+def test_fixed_calibration_holdout_saturation_report(model_dir, tmp_path):
+    calib_path = tmp_path / "calibration.json"
+    holdout_path = tmp_path / "holdout.json"
+    _write_fixed_calibration(calib_path, model_dir, factor=1.0)
+    # Held-out abs-max within the frozen 1.25x margin is not saturated.
+    _write_fixed_calibration(holdout_path, model_dir, factor=1.1)
+    result = calib.main(
+        [
+            "validate",
+            "--file",
+            str(calib_path),
+            "--model",
+            str(model_dir),
+            "--layer",
+            f"layer0:{KV_HEADS}:{HEAD_SIZE}",
+            "--holdout-file",
+            str(holdout_path),
+        ]
+    )
+    assert result == 0
+    calib_doc = json.loads(calib_path.read_text())
+    holdout_doc = json.loads(holdout_path.read_text())
+    report, reason = calib.evaluate_holdout_calibration(
+        calib_doc, holdout_doc, model_dir, {"layer0": (KV_HEADS, HEAD_SIZE)}
+    )
+    assert reason is None
+    assert report["max_saturation_rate"] == 0.0
+    assert report["layers"]["layer0"]["k_scale"]["max_scale_ratio"] <= calib.SCALE_MULTIPLIER
+
+    # Held-out abs-max above 1.25x the calibration abs-max saturates the frozen scale.
+    _write_fixed_calibration(holdout_path, model_dir, factor=2.0)
+    report, reason = calib.evaluate_holdout_calibration(
+        calib_doc, json.loads(holdout_path.read_text()), model_dir, {"layer0": (KV_HEADS, HEAD_SIZE)}
+    )
+    assert reason is None
+    assert report["max_saturation_rate"] == 1.0
+    assert report["layers"]["layer0"]["v_scale"]["saturated_channels"] == KV_HEADS * HEAD_SIZE
+    assert calib.main(
+        [
+            "validate",
+            "--file",
+            str(calib_path),
+            "--model",
+            str(model_dir),
+            "--layer",
+            f"layer0:{KV_HEADS}:{HEAD_SIZE}",
+            "--holdout-file",
+            str(holdout_path),
+        ]
+    ) == 1
+    # Missing holdout layer or wrong snapshot does not silently pass.
+    report, reason = calib.evaluate_holdout_calibration(
+        calib_doc,
+        {"version": 1, "frozen": True, "model_snapshot": calib_doc["model_snapshot"], "layers": {}},
+        model_dir,
+        {"layer0": (KV_HEADS, HEAD_SIZE)},
+    )
+    assert report is None and reason == "holdout_layer_missing"

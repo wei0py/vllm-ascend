@@ -20,6 +20,7 @@
 import inspect
 import json
 import logging
+import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -913,6 +914,7 @@ class NPUModelRunner(GPUModelRunner):
             step = None
             native_layout_failure: NativeC8LayoutError | None = None
             failed_request_ids: tuple[str, ...] = ()
+            forward_seconds = 0.0
             try:
                 if dummy_buffers is not None:
                     # Nested dummy forwards outside this path must not inherit a logical shape.
@@ -923,6 +925,7 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     else:
                         dummy_buffers.dummy_batch_shape = None
+                forward_started = time.perf_counter()
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -933,6 +936,7 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                forward_seconds = time.perf_counter() - forward_started
                 if mixed_enabled:
                     step = active_mixed_kv_step.get()
                 if mixed_enabled and step is not None:
@@ -953,6 +957,7 @@ class NPUModelRunner(GPUModelRunner):
                             json.dumps(
                                 {
                                     "id": self._mixed_kv_forward_id,
+                                    "forward_seconds": round(forward_seconds, 6),
                                     "requests": step.request_ids,
                                     "decode": step.decode_request_ids,
                                     "formats": step.formats,
