@@ -1052,3 +1052,99 @@ def test_fixed_calibration_holdout_saturation_report(model_dir, tmp_path):
         {"layer0": (KV_HEADS, HEAD_SIZE)},
     )
     assert report is None and reason == "holdout_layer_missing"
+
+
+def test_a2_split_uses_fused_legacy_subset(fake_npu, model_dir):
+    from unittest.mock import patch
+
+    impl = make_impl(model_dir, split=True, layer_name="layer0")
+    registry = NativeC8Layouts()
+    torch.manual_seed(11)
+    hist_k = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    hist_v = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    _, caches, _, _, _, _ = _native_prefill(
+        impl, registry, 2, 0, keys=hist_k, values=hist_v
+    )
+    # Seed a resident BF16 legacy request at page 4.
+    bf_hist_k = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    bf_hist_v = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    caches[0][4, :2] = bf_hist_k
+    caches[1][4, :2] = bf_hist_v
+
+    cur_k = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    cur_v = torch.randn(2, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    query = torch.randn(2, HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    metadata = make_metadata(
+        [[4], [0]], [3, 3], [1, 1], [4 * BLOCK_SIZE + 2, 2]
+    )
+    step = MixedKVStep(
+        ("bf16", "native"),
+        {"bf16": ("bf16", False), "native": ("int8", False)},
+        ("bf16", "native"),
+        executed_formats={},
+        optimize_decode=True,
+        fuse_decode_kv=True,
+        fuse_decode_kv_write=False,
+        verify_fused_decode_kv=True,
+        layout_registry=registry,
+    )
+    seen_tables = []
+
+    def gather(caches_arg, _views, table, descriptors, total, *, current_kv=None, slots=None):
+        assert current_kv is None and slots is None
+        seen_tables.append(table.tolist())
+        outputs = []
+        for cache in caches_arg:
+            parts = []
+            for request, start, length, _dest, code, _current in descriptors.tolist():
+                assert code == 0
+                pos = torch.arange(start, start + length)
+                pages = table[request, pos // BLOCK_SIZE].long()
+                offsets = pos % BLOCK_SIZE
+                parts.append(cache[pages, offsets])
+            outputs.append(torch.cat(parts))
+        return outputs
+
+    class _FakeTriton(SimpleNamespace):
+        def gather_decode_kv(self, *args, **kwargs):
+            return gather(*args, **kwargs)
+
+    fake_triton = _FakeTriton(READ_TILE=16)
+    with (
+        patch.dict("sys.modules", {"vllm_ascend.ops.triton.mixed_kv_decode": fake_triton}),
+        patch.object(mixed_kv, "_fused_decode_layout", return_value=True),
+    ):
+        out = torch.zeros_like(query)
+        mixed_kv.forward_mixed_kv(impl, step, query, cur_k, cur_v, caches, metadata, out)
+    assert step.native_c8_layers == 1
+    assert step.native_c8_decode_layers == 1
+    assert step.native_c8_direct_coverage == 0.5
+    assert step.native_c8_extra_fia_calls == 1
+    assert step.fia_calls == 2
+    assert step.fused_kv_layers == 1
+    assert step.verified_fused_kv_layers == 1
+    # The legacy subset plan only sees the BF16 row's local table.
+    assert seen_tables == [[[4]]]
+    # BF16 current token was written to the legacy cache; native cache stays untouched.
+    assert torch.equal(caches[0][4, 2], cur_k[0])
+    assert torch.equal(caches[1][4, 2], cur_v[0])
+    assert torch.all(caches[0][1] == -9)
+    # Output rows correspond to their own request even with a subset fused plan.
+    expected_bf16 = dense_attention(
+        query[:1], torch.cat([bf_hist_k, cur_k[:1]]), torch.cat([bf_hist_v, cur_v[:1]]), [1], [3], impl.scale
+    )
+    scal = impl._native_c8_scales
+    raw_k = impl._native_c8_pages_cache[0].reshape(-1, KV_HEADS * HEAD_SIZE)
+    raw_v = impl._native_c8_pages_cache[1].reshape(-1, KV_HEADS * HEAD_SIZE)
+    actual_native_k = (
+        raw_k[:3].float() * scal.k_scale.reshape(-1).float()
+    ).reshape(3, KV_HEADS, HEAD_SIZE).to(torch.bfloat16)
+    actual_native_v = (
+        raw_v[:3].float() * scal.v_scale.reshape(-1).float()
+    ).reshape(3, KV_HEADS, HEAD_SIZE).to(torch.bfloat16)
+    expected_native = dense_attention(
+        query[1:], actual_native_k, actual_native_v, [1], [3], impl.scale
+    )
+    assert torch.allclose(out[:1], expected_bf16, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(out[1:], expected_native, atol=1e-2, rtol=1e-2)
+    step.commit_native_layouts()

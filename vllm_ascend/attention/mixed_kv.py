@@ -199,7 +199,7 @@ class MixedKVStep:
     fia_calls: int = 0
     fuse_decode_kv: bool = False
     fuse_decode_kv_write: bool = False
-    fused_decode_plans: dict[tuple[int, int], FusedDecodePlan | None] = field(default_factory=dict)
+    fused_decode_plans: dict[tuple, FusedDecodePlan | None] = field(default_factory=dict)
     fused_kv_layers: int = 0
     fused_kv_write_layers: int = 0
     verify_fused_decode_kv: bool = False
@@ -2095,35 +2095,70 @@ def _forward_legacy_subset(
         and len(step.decode_request_ids) == len(step.request_ids)
         and _fused_decode_layout(key, value, caches, metadata)
     ):
+        from types import SimpleNamespace
+
         from vllm_ascend.ops.triton.mixed_kv_decode import READ_TILE, gather_decode_kv
 
-        if plan_key not in step.fused_decode_plans:
-            step.fused_decode_plans[plan_key] = _make_fused_decode_plan(step, metadata, block_size, READ_TILE)
-        if (fused := step.fused_decode_plans[plan_key]) is not None:
+        selected_rows = None if request_rows is None else tuple(request_rows)
+        if selected_rows is None:
+            fused_step, fused_metadata = step, metadata
+            fused_query, fused_key, fused_value = query, key, value
+            output_rows = None
+        else:
+            row_indices = _indices(list(selected_rows), metadata.slot_mapping)
+            fused_metadata = SimpleNamespace(
+                seq_lens_list=[metadata.seq_lens_list[row] for row in selected_rows],
+                actual_seq_lengths_q=list(range(1, len(selected_rows) + 1)),
+                block_tables=metadata.block_tables.index_select(0, row_indices),
+                slot_mapping=metadata.slot_mapping.index_select(0, row_indices),
+            )
+            subset_ids = tuple(step.request_ids[row] for row in selected_rows)
+            fused_step = SimpleNamespace(
+                request_ids=subset_ids,
+                formats={request_id: step.formats[request_id] for request_id in subset_ids},
+                decode_request_ids=subset_ids,
+                fuse_decode_kv_write=step.fuse_decode_kv_write,
+                verify_fused_decode_kv=step.verify_fused_decode_kv,
+            )
+            fused_query = query.index_select(0, row_indices)
+            fused_key = key.index_select(0, row_indices)
+            fused_value = value.index_select(0, row_indices)
+            output_rows = row_indices
+        fused_key_id = (plan_key, selected_rows)
+        if fused_key_id not in step.fused_decode_plans:
+            step.fused_decode_plans[fused_key_id] = _make_fused_decode_plan(
+                fused_step, fused_metadata, block_size, READ_TILE
+            )
+        if (fused := step.fused_decode_plans[fused_key_id]) is not None:
             count = len(fused.query_ends)
             if not step.fuse_decode_kv_write:
-                _write_fused_decode(key, value, caches, fused)
+                _write_fused_decode(fused_key, fused_value, caches, fused)
             keys, values = gather_decode_kv(
                 caches,
                 tuple(_page_views(cache, "int8") for cache in caches),
-                metadata.block_tables,
+                fused_metadata.block_tables,
                 fused.descriptors,
                 fused.kv_ends[-1],
-                current_kv=(key, value) if step.fuse_decode_kv_write else None,
-                slots=metadata.slot_mapping if step.fuse_decode_kv_write else None,
+                current_kv=(fused_key, fused_value) if step.fuse_decode_kv_write else None,
+                slots=fused_metadata.slot_mapping if step.fuse_decode_kv_write else None,
             )
             if step.verify_fused_decode_kv:
                 if step.fuse_decode_kv_write:
-                    _verify_fused_write(key, value, caches, fused)
-                _verify_fused_gather(step, metadata, caches, (keys, values), block_size, fused)
+                    _verify_fused_write(fused_key, fused_value, caches, fused)
+                _verify_fused_gather(fused_step, fused_metadata, caches, (keys, values), block_size, fused)
                 step.verified_fused_kv_layers += 1
             rows = fused.reordered_rows
-            q = query[:count].contiguous() if rows is None else query.index_select(0, rows)
-            result = _attention(impl, q, keys, values, fused.query_ends, fused.kv_ends, None)
             if rows is None:
+                q = fused_query[:count].contiguous()
+                destination = output_rows
+            else:
+                q = fused_query.index_select(0, rows)
+                destination = rows if output_rows is None else output_rows.index_select(0, rows)
+            result = _attention(impl, q, keys, values, fused.query_ends, fused.kv_ends, None)
+            if destination is None:
                 output[:count].copy_(result)
             else:
-                output.index_copy_(0, rows, result)
+                output.index_copy_(0, destination, result)
             if step.executed_formats is not None:
                 step.fused_kv_write_layers += int(step.fuse_decode_kv_write)
             _record_attention(step, fused.precisions, 1, fused=True)
@@ -2228,7 +2263,7 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
                 block_size,
                 plan_key,
                 subset,
-                allow_fused=subset is None,
+                allow_fused=True,
                 converted_hint=conversion["tokens"] > 0,
             )
             step.native_c8_legacy_fia_calls += legacy_fia

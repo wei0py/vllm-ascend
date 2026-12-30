@@ -53,6 +53,7 @@ def probe(args):
                 "packed_int4": args.packed_int4,
                 "optimize_decode": args.optimize_decode,
                 "fuse_decode_kv": args.fuse_decode_kv,
+                "split_mixed_layout": args.split_mixed_layout,
                 "fuse_decode_kv_write": args.fuse_decode_kv_write,
                 "verify_fused_decode_kv": args.fuse_decode_kv,
                 "paged_qdq": args.paged_qdq,
@@ -148,6 +149,7 @@ def verify(
     fuse_decode_kv=False,
     fuse_decode_kv_write=False,
     paged_qdq=False,
+    split_mixed_layout=False,
 ):
     """Check observed formats, conversion and bounded storage for each decode step."""
     mixed_steps = []
@@ -223,10 +225,20 @@ def verify(
                         raise SystemExit(f"Expected fused QDQ before native attention in forward {forward_id}")
                     paged_qdq_steps.append(forward_id)
                 if optimize_decode and len(record["decode"]) == len(record["requests"]):
-                    if record.get("fia_calls") != expected:
-                        raise SystemExit(f"Expected one FIA call per attention layer in forward {forward_id}")
+                    expected_fia = expected * (2 if split_mixed_layout else 1)
+                    if record.get("fia_calls") != expected_fia:
+                        raise SystemExit(
+                            f"Expected {expected_fia} FIA calls in forward {forward_id}, got {record.get('fia_calls')}"
+                        )
+                    if split_mixed_layout:
+                        if record.get("native_c8_decode_layers") != expected:
+                            raise SystemExit(f"Expected native INT8 decode in every layer of forward {forward_id}")
+                        if record.get("native_c8_history_gathers") != 0:
+                            raise SystemExit(f"Expected no native INT8 history gather in forward {forward_id}")
+                        if record.get("native_c8_direct_coverage") != 0.5:
+                            raise SystemExit(f"Expected 50% direct request coverage in forward {forward_id}")
                     optimized_steps.append(forward_id)
-                    if fuse_decode_kv and not planned_conversion:
+                    if fuse_decode_kv and not planned_conversion and not split_mixed_layout:
                         if record.get("fused_kv_layers") != expected:
                             raise SystemExit(f"Expected fused KV preparation in every layer of forward {forward_id}")
                         if fuse_decode_kv_write and record.get("fused_kv_write_layers") != expected:
@@ -280,6 +292,11 @@ def main():
         "--optimize-decode", action="store_true", help="Verify a single FIA call per mixed decode layer"
     )
     parser.add_argument(
+        "--split-mixed-layout",
+        action="store_true",
+        help="Verify A2 split decode: native INT8 plus legacy rows in the same batch",
+    )
+    parser.add_argument(
         "--fuse-decode-kv", action="store_true", help="Verify fused KV preparation for fixed-page mixed decode"
     )
     parser.add_argument("--fuse-decode-kv-write", action="store_true", help="Verify fused current KV cache writes")
@@ -325,6 +342,7 @@ def main():
             fuse_decode_kv=args.fuse_decode_kv,
             fuse_decode_kv_write=args.fuse_decode_kv_write,
             paged_qdq=args.paged_qdq,
+            split_mixed_layout=args.split_mixed_layout,
         )
         return
     if args.worker:
@@ -350,6 +368,7 @@ def main():
         fuse_decode_kv=args.fuse_decode_kv,
         fuse_decode_kv_write=args.fuse_decode_kv_write,
         paged_qdq=args.paged_qdq,
+        split_mixed_layout=args.split_mixed_layout,
     )
 
 
