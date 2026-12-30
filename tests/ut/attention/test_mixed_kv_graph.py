@@ -142,11 +142,14 @@ def test_configure_mixed_kv_relaxes_only_enforce_eager_for_graph_decode():
         (1, 1, False, True),
         (2, 1, False, False),
         (2, 1, True, True),
-        (4, 1, True, False),
+        (4, 1, False, False),
+        (4, 1, True, True),
+        (8, 1, True, False),
         (2, 2, True, False),
+        (4, 2, True, False),
     ],
 )
-def test_configure_mixed_kv_allows_only_tp2_with_graph_decode(tp, pp, graph_decode, ok):
+def test_configure_mixed_kv_allows_only_tp2_or_tp4_with_graph_decode(tp, pp, graph_decode, ok):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,
@@ -190,10 +193,11 @@ def test_configure_mixed_kv_allows_only_tp2_with_graph_decode(tp, pp, graph_deco
                 configure_mixed_kv(config, ascend_config)
 
 
-def test_configure_mixed_kv_rejects_packed_pages_on_tp2():
+@pytest.mark.parametrize("tp", [2, 4])
+def test_configure_mixed_kv_rejects_packed_pages_on_multi_tp(tp):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=2,
+            tensor_parallel_size=tp,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             prefill_context_parallel_size=1,
