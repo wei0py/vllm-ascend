@@ -637,6 +637,15 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
+            if (
+                self.ascend_config.mixed_kv_cache_config.enabled
+                and self.ascend_config.mixed_kv_cache_config.native_int8_decode
+            ):
+                from vllm_ascend.attention.mixed_kv import prewarm_native_c8_layers
+
+                prewarm_native_c8_layers(
+                    self.compilation_config.static_forward_context, self.max_num_reqs, self.max_num_tokens
+                )
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -939,6 +948,9 @@ class NPUModelRunner(GPUModelRunner):
                                     "verified_fused_kv_layers": step.verified_fused_kv_layers,
                                     "paged_qdq_layers": step.paged_qdq_layers,
                                     "fused_qdq_layers": step.fused_qdq_layers,
+                                    "native_c8_layers": step.native_c8_layers,
+                                    "native_c8_decode_layers": step.native_c8_decode_layers,
+                                    "native_c8_history_gathers": step.native_c8_history_gathers,
                                     "converted_layers": step.converted_layers,
                                     "packed_used_units": step.packed.used_units if step.packed is not None else None,
                                     "packed_used_pages": (step.packed.used_pages if step.packed is not None else None),

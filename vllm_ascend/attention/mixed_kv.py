@@ -70,6 +70,51 @@ class PagedQDQPlan:
 
 
 @dataclass
+class NativeC8PrefillPlan:
+    prefixed: bool = False
+    decode_rows: torch.Tensor | None = None
+    decode_block_table: torch.Tensor | None = None
+    decode_seq_lens: list[int] = field(default_factory=list)
+    prefill_rows: torch.Tensor | None = None
+    prefill_block_table: torch.Tensor | None = None
+    prefill_q_ends: list[int] = field(default_factory=list)
+    prefill_kv_lens: list[int] = field(default_factory=list)
+    prefill_identity_rows: bool = False
+    prefill_identity_requests: bool = False
+    decode_start: int = -1
+    decode_contiguous: bool = False
+    prefill_start: int = -1
+    prefill_contiguous: bool = False
+
+
+@dataclass
+class NativeC8Plan:
+    query_rows: torch.Tensor
+    query_ends: list[int]
+    kv_ends: list[int]
+    write_slots: torch.Tensor
+    kernel_block_table: torch.Tensor | None
+    seq_lens: list[int]
+    decode: bool
+    identity_rows: bool = False
+    query_spans: list[tuple[int, int]] = field(default_factory=list)
+    write_slots_i32: torch.Tensor | None = None
+    paged_prefill: NativeC8PrefillPlan | None = None
+
+
+@dataclass
+class NativeC8Scales:
+    k_scale: torch.Tensor
+    v_scale: torch.Tensor
+    k_inv: torch.Tensor
+    v_inv: torch.Tensor
+    k_offset: torch.Tensor
+    v_offset: torch.Tensor
+    k_aq: torch.Tensor
+    v_aq: torch.Tensor
+
+
+@dataclass
 class MixedKVStep:
     request_ids: tuple[str, ...]
     formats: dict[str, tuple[str, bool]]
@@ -93,6 +138,11 @@ class MixedKVStep:
     paged_qdq_plans: dict[tuple[int, int], PagedQDQPlan] = field(default_factory=dict)
     paged_qdq_layers: int = 0
     fused_qdq_layers: int = 0
+    native_c8_plans: dict[tuple[int, int], "NativeC8Plan | None"] = field(default_factory=dict)
+    native_c8_layers: int = 0
+    native_c8_decode_layers: int = 0
+    native_c8_history_gathers: int = 0
+    native_c8_fast: bool = False
 
     @cached_property
     def uses_quantized_kv(self) -> bool:
@@ -358,6 +408,7 @@ def _attention(impl, query, key, value, query_ends, kv_ends, mask):
         num_heads=impl.num_heads,
         num_key_value_heads=impl.num_kv_heads,
         input_layout="TND",
+        block_size=128,
         scale=impl.scale,
         actual_seq_lengths=query_ends,
         actual_seq_lengths_kv=kv_ends,
@@ -534,13 +585,24 @@ def _verify_fused_write(key, value, caches, plan):
                 )
 
 
-def _record_attention(step, precisions, fia_calls, *, converted=False, fused=False):
+def _record_attention(
+    step,
+    precisions,
+    fia_calls,
+    *,
+    converted=False,
+    fused=False,
+    native_c8=False,
+    native_c8_decode=False,
+):
     if (counts := step.executed_formats) is not None:
         for precision in precisions:
             counts[precision] = counts.get(precision, 0) + 1
         step.converted_layers += int(converted)
         step.fia_calls += fia_calls
         step.fused_kv_layers += int(fused)
+        step.native_c8_layers += int(native_c8)
+        step.native_c8_decode_layers += int(native_c8_decode)
     step.attention_layers += 1
 
 
@@ -620,6 +682,833 @@ def prepare_paged_qdq(impl, step, key, value, kv_cache, metadata):
     return key, value
 
 
+_NATIVE_C8_LAYOUTS: dict[str, str] = {}
+_NATIVE_C8_KERNEL_WARMED = False
+
+
+def warmup_native_c8_kernel(kv_heads: int, head_size: int) -> None:
+    """Compile the INT8 ND write kernel during model startup."""
+    global _NATIVE_C8_KERNEL_WARMED
+    if _NATIVE_C8_KERNEL_WARMED:
+        return
+    try:
+        import torch_npu
+
+        if not torch.npu.is_available():
+            return
+        from vllm_ascend.attention.paged_c8 import C8_KERNEL_BLOCK_SIZE
+
+        device = torch.device("npu", torch.npu.current_device())
+        shape = (1, kv_heads, head_size)
+        key = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+        value = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+        pages = torch.zeros((1, C8_KERNEL_BLOCK_SIZE, kv_heads * head_size), dtype=torch.int8, device=device)
+        value_pages = torch.zeros_like(pages)
+        slots = torch.zeros((1,), dtype=torch.int64, device=device)
+        scale = torch.ones((kv_heads, head_size), dtype=torch.bfloat16, device=device)
+        offset = torch.zeros_like(scale)
+        from vllm_ascend.ops.triton.c8_nd_write import _c8_nd_quant_scatter
+
+        args = (
+            key,
+            value,
+            scale,
+            scale,
+            offset,
+            offset,
+            pages,
+            value_pages,
+            slots,
+            1,
+            kv_heads,
+            head_size,
+            C8_KERNEL_BLOCK_SIZE,
+            key.stride(0),
+            key.stride(1),
+            value.stride(0),
+            value.stride(1),
+            scale.stride(0),
+            pages.stride(0),
+            pages.stride(1),
+        )
+        kernel = _c8_nd_quant_scatter[(1,)](*args)
+        kernel_key = (
+            pages.device.index,
+            kv_heads,
+            head_size,
+            C8_KERNEL_BLOCK_SIZE,
+            key.stride(0),
+            key.stride(1),
+            value.stride(0),
+            value.stride(1),
+            scale.stride(0),
+            pages.stride(0),
+            pages.stride(1),
+        )
+        _NATIVE_C8_KERNEL_CACHE[kernel_key] = kernel
+        torch.npu.synchronize()
+        _NATIVE_C8_KERNEL_WARMED = True
+    except Exception:
+        return
+
+
+def _native_c8_config_enabled(impl) -> bool:
+    config = getattr(getattr(impl, "vllm_config", None), "additional_config", None) or {}
+    mixed = config.get("mixed_kv_cache_config") or {}
+    return bool(mixed.get("native_int8_decode", False))
+
+
+def _native_c8_pages(impl, caches, block_size: int, kv_heads: int, head_size: int):
+    """Return contiguous INT8 ND kernel pages dedicated to this attention layer.
+
+    The runtime exposes strided BF16 kernel-page views, so a contiguous INT8
+    ND page cannot safely alias every BF16 page.  Allocate one real INT8 ND
+    page per runtime kernel page instead.  A logical 640-token manager block
+    therefore owns five 128-token INT8 kernel pages, matching the kernel block
+    table already produced by vLLM.
+    """
+    from vllm_ascend.attention.paged_c8 import C8_KERNEL_BLOCK_SIZE
+
+    if block_size != C8_KERNEL_BLOCK_SIZE or caches[0].ndim != 4:
+        return None
+    num_pages = caches[0].shape[0]
+    shape = (num_pages, block_size, kv_heads * head_size)
+    pages = getattr(impl, "_native_c8_pages_cache", None)
+    if pages is None or pages[0].shape != shape or pages[0].device != caches[0].device:
+        pages = tuple(
+            torch.empty(shape, dtype=torch.int8, device=caches[0].device) for _ in range(2)
+        )
+        impl._native_c8_pages_cache = pages
+    return pages, C8_KERNEL_BLOCK_SIZE
+
+
+def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int = 2048) -> None:
+    """Allocate sidecar INT8 pages and warm one-time native path kernels."""
+    warmed_calibration = False
+    warmed_decode = False
+    warmed_prefill = False
+    for layer in layers.values():
+        impl = getattr(layer, "impl", None)
+        if impl is None or not getattr(impl, "mixed_kv_enabled", False):
+            continue
+        if not _native_c8_config_enabled(impl):
+            continue
+        kv_cache = getattr(layer, "kv_cache", None)
+        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+            continue
+        caches = tuple(kv_cache)
+        if any(cache.ndim != 4 or cache.dtype != torch.bfloat16 for cache in caches):
+            continue
+        block_size = caches[0].shape[1]
+        info = _native_c8_pages(impl, caches, block_size, impl.num_kv_heads, impl.head_size)
+        if info is None:
+            continue
+        pages, kernel_block_size = info
+        device = caches[0].device
+        if not warmed_calibration:
+            try:
+                dummy = torch.zeros(
+                    (1, impl.num_kv_heads, impl.head_size), dtype=torch.bfloat16, device=device
+                )
+                _ = (dummy.float().abs().amax(dim=0, keepdim=True) * (1.25 / 127.0)).clamp_min(
+                    torch.finfo(torch.float32).tiny
+                )
+                torch.npu.synchronize()
+                warmed_calibration = True
+            except Exception:
+                pass
+        if not warmed_decode:
+            try:
+                from vllm_ascend.attention.paged_c8 import decode_paged_c8
+
+                max_batch = max(1, min(int(max_num_reqs), 16))
+                page_count = pages[0].shape[0]
+                for batch in sorted({1, max_batch}):
+                    query = torch.zeros(
+                        (batch, impl.num_heads, impl.head_size), dtype=torch.bfloat16, device=device
+                    )
+                    if page_count >= 2:
+                        table = torch.tensor([[0, 1]], dtype=torch.int32, device=device).repeat(batch, 1)
+                        seq_lens = [253] * batch
+                    else:
+                        table = torch.zeros((batch, 1), dtype=torch.int32, device=device)
+                        seq_lens = [1] * batch
+                    scale = torch.ones(
+                        (1, impl.num_kv_heads, 1, impl.head_size), dtype=torch.bfloat16, device=device
+                    )
+                    decode_paged_c8(
+                        query,
+                        pages[0],
+                        pages[1],
+                        scale,
+                        scale,
+                        table,
+                        seq_lens,
+                        num_heads=impl.num_heads,
+                        num_kv_heads=impl.num_kv_heads,
+                        block_size=kernel_block_size,
+                        softmax_scale=impl.scale,
+                    )
+                torch.npu.synchronize()
+                warmed_decode = True
+            except Exception:
+                pass
+        if not warmed_prefill:
+            try:
+                import torch_npu
+                from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
+
+                tokens = max(1, min(int(max_num_tokens), 2048))
+                query = torch.zeros(
+                    (tokens, impl.num_heads, impl.head_size), dtype=torch.bfloat16, device=device
+                )
+                key = torch.zeros(
+                    (tokens, impl.num_kv_heads, impl.head_size), dtype=torch.bfloat16, device=device
+                )
+                value = torch.zeros_like(key)
+                mask = AttentionMaskBuilder(device).get_splitfuse_attn_mask()
+                torch_npu.npu_fused_infer_attention_score(
+                    query=query,
+                    key=key,
+                    value=value,
+                    num_heads=impl.num_heads,
+                    num_key_value_heads=impl.num_kv_heads,
+                    input_layout="TND",
+                    scale=impl.scale,
+                    actual_seq_lengths=[tokens],
+                    actual_seq_lengths_kv=[tokens],
+                    atten_mask=mask,
+                    sparse_mode=3,
+                )
+                views = _bf16_paged_views(caches, block_size, impl.num_kv_heads, impl.head_size)
+                if views is not None:
+                    warm_reqs = max(1, min(int(max_num_reqs), 8))
+                    seq_len = min(253, max(1, tokens // warm_reqs))
+                    warm_query = torch.zeros(
+                        (warm_reqs * seq_len, impl.num_heads, impl.head_size),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    warm_table = torch.zeros(
+                        (warm_reqs, (seq_len + kernel_block_size - 1) // kernel_block_size),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    _paged_bf16_attention(
+                        impl,
+                        warm_query,
+                        views[0],
+                        views[1],
+                        warm_table,
+                        list(accumulate([seq_len] * warm_reqs)),
+                        [seq_len] * warm_reqs,
+                        mask,
+                        kernel_block_size,
+                    )
+                warm_tokens = min(16, max_num_reqs)
+                warm_key = torch.zeros(
+                    (warm_tokens, impl.num_kv_heads, impl.head_size), dtype=torch.bfloat16, device=device
+                )
+                torch_npu.npu_scatter_pa_kv_cache(
+                    key=warm_key,
+                    value=warm_key,
+                    key_cache=caches[0],
+                    value_cache=caches[1],
+                    slot_mapping=torch.arange(warm_tokens, dtype=torch.int32, device=device),
+                    cache_mode="Norm",
+                )
+                torch.npu.synchronize()
+                warmed_prefill = True
+            except Exception:
+                pass
+
+
+def _native_c8_scales(impl, key_rows: torch.Tensor, value_rows: torch.Tensor) -> NativeC8Scales | None:
+    scales = getattr(impl, "_native_c8_scales", None)
+    if scales is not None:
+        return scales
+    heads = impl.num_kv_heads
+    head_size = impl.head_size
+    if key_rows.ndim != 3 or tuple(key_rows.shape[1:]) != (heads, head_size):
+        return None
+    if value_rows.shape != key_rows.shape:
+        return None
+
+    def calibrate(data: torch.Tensor):
+        amax = data.reshape(-1, heads, head_size).float().abs().amax(dim=0, keepdim=True)
+        scale = (amax * (1.25 / 127.0)).clamp_min(torch.finfo(torch.float32).tiny).to(torch.bfloat16)
+        scale = scale.contiguous()
+        inv = scale.reciprocal().reshape(heads, head_size).contiguous()
+        offset = torch.zeros((heads, head_size), dtype=torch.bfloat16, device=data.device)
+        antiquant = scale.view(1, heads, 1, head_size).contiguous()
+        return scale, inv, offset, antiquant
+
+    k_scale, k_inv, k_offset, k_aq = calibrate(key_rows)
+    v_scale, v_inv, v_offset, v_aq = calibrate(value_rows)
+    scales = NativeC8Scales(k_scale, v_scale, k_inv, v_inv, k_offset, v_offset, k_aq, v_aq)
+    impl._native_c8_scales = scales
+    return scales
+
+
+def _native_c8_plan(step, metadata, block_size: int, kernel_block_size: int):
+    """Build the pure-INT8 query, write and kernel-page plan for one step."""
+    count = len(step.request_ids)
+    query_ends = metadata.actual_seq_lengths_q
+    seq_lens = metadata.seq_lens_list
+    if len(query_ends) != count or len(seq_lens) != count or not count:
+        return None
+    query_starts = [0, *query_ends[:-1]]
+    rows: list[int] = []
+    query_lens: list[int] = []
+    query_spans: list[tuple[int, int]] = []
+    for row, request_id in enumerate(step.request_ids):
+        precision, convert = step.formats[request_id]
+        if precision != "int8" or convert:
+            return None
+        start, end = query_starts[row], query_ends[row]
+        query_len = end - start
+        kv_len = seq_lens[row]
+        if query_len <= 0 or kv_len < query_len:
+            return None
+        rows.extend(range(start, end))
+        query_lens.append(query_len)
+        query_spans.append((start, end))
+    if not rows:
+        return None
+    table = metadata.block_tables
+    row_ids = _indices(rows, table)
+    write_slots = metadata.slot_mapping.index_select(0, row_ids).long()
+    decode = all(length == 1 for length in query_lens) and len(step.decode_request_ids) == count
+    kernel_table = None
+    if decode:
+        max_kernel = max((int(length) + kernel_block_size - 1) // kernel_block_size for length in seq_lens)
+        kernel_table = table[:count, :max_kernel].to(dtype=torch.int32).contiguous()
+    return NativeC8Plan(
+        row_ids,
+        list(accumulate(query_lens)),
+        list(accumulate(seq_lens)),
+        write_slots,
+        kernel_table,
+        list(seq_lens),
+        decode,
+        rows == list(range(len(rows))),
+        query_spans,
+    )
+
+
+_NATIVE_C8_KERNEL_CACHE: dict[tuple, object] = {}
+_NATIVE_C8_VECTOR_CORES: int | None = None
+
+
+def _native_c8_write(impl, plan: NativeC8Plan, key_rows: torch.Tensor, value_rows: torch.Tensor, raw_caches, scales: NativeC8Scales):
+    if plan.write_slots.numel() < key_rows.shape[0]:
+        raise RuntimeError("Native C8 write needs one slot per current token.")
+    if key_rows.device.type != "npu":
+        from vllm_ascend.ops.triton.c8_nd_write import quantize_write_c8_nd_pages
+
+        quantize_write_c8_nd_pages(
+            key_rows,
+            value_rows,
+            raw_caches[0],
+            raw_caches[1],
+            plan.write_slots,
+            scales.k_inv,
+            scales.v_inv,
+            scales.k_offset,
+            scales.v_offset,
+        )
+        return
+    global _NATIVE_C8_VECTOR_CORES
+    if _NATIVE_C8_VECTOR_CORES is None:
+        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+        init_device_properties_triton()
+        _NATIVE_C8_VECTOR_CORES = get_vectorcore_num()
+    tasks = key_rows.shape[0]
+    heads = scales.k_inv.shape[0]
+    head_size = scales.k_inv.shape[1]
+    k0, k1 = key_rows.stride(0), key_rows.stride(1)
+    v0, v1 = value_rows.stride(0), value_rows.stride(1)
+    inv0 = scales.k_inv.stride(0)
+    p0, p1 = raw_caches[0].stride(0), raw_caches[0].stride(1)
+    block_size = raw_caches[0].shape[1]
+    device_index = raw_caches[0].device.index
+    strides_key = (k0, k1, v0, v1, inv0, p0, p1)
+    writer = getattr(impl, "_native_c8_writer", None)
+    if (
+        writer is None
+        or writer[1] != heads
+        or writer[2] != head_size
+        or writer[3] != block_size
+        or writer[4] != strides_key
+        or writer[5] != device_index
+    ):
+        from triton.runtime import driver as triton_driver
+
+        kernel_key = (device_index, heads, head_size, block_size, *strides_key)
+        kernel = _NATIVE_C8_KERNEL_CACHE.get(kernel_key)
+        if kernel is None:
+            from vllm_ascend.ops.triton.c8_nd_write import _c8_nd_quant_scatter
+
+            grid = min(_NATIVE_C8_VECTOR_CORES, max(tasks, 1))
+            kernel = _c8_nd_quant_scatter[(grid,)](
+                key_rows,
+                value_rows,
+                scales.k_inv,
+                scales.v_inv,
+                scales.k_offset,
+                scales.v_offset,
+                raw_caches[0],
+                raw_caches[1],
+                plan.write_slots,
+                tasks,
+                heads,
+                head_size,
+                block_size,
+                k0,
+                k1,
+                v0,
+                v1,
+                inv0,
+                p0,
+                p1,
+            )
+            _NATIVE_C8_KERNEL_CACHE[kernel_key] = kernel
+        writer = (kernel, heads, head_size, block_size, strides_key, device_index, triton_driver)
+        impl._native_c8_writer = writer
+    kernel = writer[0]
+    triton_driver = writer[6]
+    grid = min(_NATIVE_C8_VECTOR_CORES, max(tasks, 1))
+    stream = triton_driver.active.get_current_stream(triton_driver.active.get_current_device())
+    kernel.run(
+        grid,
+        1,
+        1,
+        stream,
+        kernel.function,
+        kernel.packed_metadata,
+        None,
+        None,
+        None,
+        key_rows,
+        value_rows,
+        scales.k_inv,
+        scales.v_inv,
+        scales.k_offset,
+        scales.v_offset,
+        raw_caches[0],
+        raw_caches[1],
+        plan.write_slots,
+        tasks,
+        heads,
+        head_size,
+        block_size,
+        k0,
+        k1,
+        v0,
+        v1,
+        inv0,
+        p0,
+        p1,
+    )
+
+def _native_c8_dequant_decode_kv(
+    plan: NativeC8Plan,
+    pages,
+    metadata,
+    block_size: int,
+    scales: NativeC8Scales,
+):
+    """Expand native INT8 ND pages to BF16 TND only for prefill/chunked steps."""
+    table = metadata.block_tables
+    rows = []
+    for row, length in enumerate(plan.seq_lens):
+        positions = torch.arange(int(length), device=table.device)
+        logical_pages = table[row, positions // block_size].long()
+        offsets = positions % block_size
+        rows.append(logical_pages * block_size + offsets)
+    if not rows:
+        return None
+    all_rows = torch.cat(rows)
+    heads = scales.k_scale.shape[1]
+    head_size = scales.k_scale.shape[2]
+    raw_rows = pages[0].reshape(-1, heads * head_size)
+    value_raw_rows = pages[1].reshape(-1, heads * head_size)
+    keys = raw_rows.index_select(0, all_rows).reshape(-1, heads, head_size).float()
+    values = value_raw_rows.index_select(0, all_rows).reshape(-1, heads, head_size).float()
+    keys = (keys * scales.k_scale).to(torch.bfloat16)
+    values = (values * scales.v_scale).to(torch.bfloat16)
+    return keys.contiguous(), values.contiguous()
+
+
+def _bf16_paged_views(caches, block_size: int, kv_heads: int, head_size: int):
+    """Expose the existing BF16 cache pages as FIA TND paged K/V views."""
+    if any(cache.ndim != 4 or cache.dtype != torch.bfloat16 for cache in caches):
+        return None
+    width = kv_heads * head_size
+    views = []
+    for cache in caches:
+        if cache.shape[1] != block_size or cache.shape[2] * cache.shape[3] != width:
+            return None
+        if cache.stride(-1) != 1 or cache.stride(2) != head_size or cache.stride(1) != width:
+            return None
+        views.append(
+            cache.as_strided(
+                (cache.shape[0], block_size, width),
+                (cache.stride(0), cache.stride(1), 1),
+                cache.storage_offset(),
+            )
+        )
+    return tuple(views)
+
+
+def _get_bf16_paged_views(impl, caches, block_size: int):
+    views = getattr(impl, "_native_c8_bf16_views_cache", None)
+    if views is not None:
+        return views
+    views = _bf16_paged_views(caches, block_size, impl.num_kv_heads, impl.head_size)
+    if views is not None:
+        impl._native_c8_bf16_views_cache = views
+    return views
+
+
+def _write_bf16_prefill_cache(caches, plan: NativeC8Plan, key_rows: torch.Tensor, value_rows: torch.Tensor) -> None:
+    import torch_npu
+
+    if plan.write_slots_i32 is None:
+        plan.write_slots_i32 = plan.write_slots.to(torch.int32).contiguous()
+    torch_npu.npu_scatter_pa_kv_cache(
+        key=key_rows,
+        value=value_rows,
+        key_cache=caches[0],
+        value_cache=caches[1],
+        slot_mapping=plan.write_slots_i32,
+        cache_mode="Norm",
+    )
+
+def _paged_bf16_attention(
+    impl,
+    query,
+    key_view,
+    value_view,
+    block_table,
+    query_ends,
+    kv_lens,
+    mask,
+    block_size: int,
+):
+    import torch_npu
+
+    result, _ = torch_npu.npu_fused_infer_attention_score(
+        query=query,
+        key=key_view,
+        value=value_view,
+        num_heads=impl.num_heads,
+        num_key_value_heads=impl.num_kv_heads,
+        input_layout="TND",
+        block_size=block_size,
+        scale=impl.scale,
+        actual_seq_lengths=query_ends,
+        actual_seq_lengths_kv=kv_lens,
+        block_table=block_table,
+        atten_mask=mask,
+        sparse_mode=3,
+    )
+    return result
+
+
+def _make_c8_prefill_plan(plan: NativeC8Plan, metadata) -> NativeC8PrefillPlan:
+    count = len(plan.query_spans)
+    table = metadata.block_tables[:count].to(dtype=torch.int32).contiguous()
+    decode_requests = [i for i, (start, end) in enumerate(plan.query_spans) if end - start == 1]
+    prefill_requests = [i for i, (start, end) in enumerate(plan.query_spans) if end - start > 1]
+    prefill = NativeC8PrefillPlan(prefixed=True)
+    if decode_requests:
+        decode_row_ids = [plan.query_spans[i][0] for i in decode_requests]
+        prefill.decode_rows = _indices(decode_row_ids, table)
+        request_rows = _indices(decode_requests, table)
+        prefill.decode_block_table = table.index_select(0, request_rows)
+        prefill.decode_seq_lens = [plan.seq_lens[i] for i in decode_requests]
+        prefill.decode_start = decode_row_ids[0]
+        prefill.decode_contiguous = decode_row_ids == list(
+            range(prefill.decode_start, prefill.decode_start + len(decode_row_ids))
+        )
+    if prefill_requests:
+        row_ids: list[int] = []
+        query_lens: list[int] = []
+        for index in prefill_requests:
+            start, end = plan.query_spans[index]
+            row_ids.extend(range(start, end))
+            query_lens.append(end - start)
+        prefill.prefill_rows = _indices(row_ids, table)
+        request_rows = _indices(prefill_requests, table)
+        prefill.prefill_block_table = table.index_select(0, request_rows)
+        prefill.prefill_q_ends = list(accumulate(query_lens))
+        prefill.prefill_kv_lens = [plan.seq_lens[i] for i in prefill_requests]
+        prefill.prefill_identity_rows = row_ids == list(range(len(row_ids)))
+        prefill.prefill_start = row_ids[0]
+        prefill.prefill_contiguous = row_ids == list(
+            range(prefill.prefill_start, prefill.prefill_start + len(row_ids))
+        )
+    return prefill
+
+
+def _native_c8_prefill_paged(
+    impl,
+    query,
+    query_rows,
+    key_rows,
+    value_rows,
+    caches,
+    metadata,
+    output,
+    plan: NativeC8Plan,
+    scales: NativeC8Scales,
+    pages,
+    block_size: int,
+    kernel_block_size: int,
+):
+    """Run prefill without BF16 TND expansion using paged BF16 and INT8 pages.
+
+    Prefill writes the same new tokens to both the runtime BF16 cache (used by
+    the BF16 TND-paged FIA, which supports arbitrary query lengths) and the real
+    INT8 ND sidecar pages (used by decode).  Mixed decode/prefill batches split
+    into a direct INT8 BNSD decode FIA and a BF16 TND-paged prefill FIA, mirroring
+    the standard chunked-prefill split.
+    """
+    if metadata.attn_mask is None:
+        return None
+    views = _get_bf16_paged_views(impl, caches, block_size)
+    if views is None:
+        return None
+    if plan.paged_prefill is None:
+        plan.paged_prefill = _make_c8_prefill_plan(plan, metadata)
+    prefill = plan.paged_prefill
+    _write_bf16_prefill_cache(caches, plan, key_rows, value_rows)
+    calls = 0
+    if prefill.decode_rows is not None:
+        from vllm_ascend.attention.paged_c8 import decode_paged_c8
+
+        decode_count = len(prefill.decode_seq_lens)
+        if prefill.decode_contiguous:
+            decode_query = query[prefill.decode_start : prefill.decode_start + decode_count]
+        else:
+            decode_query = query.index_select(0, prefill.decode_rows)
+        result = decode_paged_c8(
+            decode_query.unsqueeze(2),
+            pages[0],
+            pages[1],
+            scales.k_aq,
+            scales.v_aq,
+            prefill.decode_block_table,
+            prefill.decode_seq_lens,
+            num_heads=impl.num_heads,
+            num_kv_heads=impl.num_kv_heads,
+            block_size=kernel_block_size,
+            softmax_scale=impl.scale,
+        )
+        if prefill.decode_contiguous:
+            output[prefill.decode_start : prefill.decode_start + decode_count].copy_(result)
+        else:
+            output.index_copy_(0, prefill.decode_rows, result)
+        calls += 1
+    if prefill.prefill_rows is not None:
+        row_count = prefill.prefill_rows.numel()
+        if prefill.prefill_contiguous:
+            prefill_query = query[prefill.prefill_start : prefill.prefill_start + row_count]
+        elif prefill.prefill_identity_rows:
+            prefill_query = query_rows[:row_count] if plan.identity_rows else query[:row_count]
+        else:
+            prefill_query = query.index_select(0, prefill.prefill_rows)
+        result = _paged_bf16_attention(
+            impl,
+            prefill_query,
+            views[0],
+            views[1],
+            prefill.prefill_block_table,
+            prefill.prefill_q_ends,
+            prefill.prefill_kv_lens,
+            metadata.attn_mask,
+            kernel_block_size,
+        )
+        if prefill.prefill_contiguous:
+            output[prefill.prefill_start : prefill.prefill_start + row_count].copy_(result)
+        elif prefill.prefill_identity_rows and plan.identity_rows:
+            output[:row_count].copy_(result)
+        else:
+            output.index_copy_(0, prefill.prefill_rows, result)
+        calls += 1
+    return calls
+
+def _forward_native_c8(impl, step, query, key, value, caches, metadata, output, plan_key, block_size):
+    pages = getattr(impl, "_native_c8_pages_cache", None)
+    kernel_block_size = getattr(impl, "_native_c8_kernel_block_size", None)
+    if pages is None or kernel_block_size is None:
+        pages_info = _native_c8_pages(impl, caches, block_size, impl.num_kv_heads, impl.head_size)
+        if pages_info is None:
+            return None
+        pages, kernel_block_size = pages_info
+        impl._native_c8_kernel_block_size = kernel_block_size
+    if plan_key not in step.native_c8_plans:
+        step.native_c8_plans[plan_key] = _native_c8_plan(
+            step, metadata, block_size, kernel_block_size
+        )
+    plan = step.native_c8_plans[plan_key]
+    if plan is None:
+        return None
+    token_count = len(plan.query_rows)
+    if plan.identity_rows:
+        key_rows = key[:token_count]
+        value_rows = value[:token_count]
+        query_rows = query[:token_count]
+    else:
+        key_rows = key.index_select(0, plan.query_rows)
+        value_rows = value.index_select(0, plan.query_rows)
+        query_rows = query.index_select(0, plan.query_rows)
+    if not key_rows.is_contiguous():
+        key_rows = key_rows.contiguous()
+    if not value_rows.is_contiguous():
+        value_rows = value_rows.contiguous()
+    scales = getattr(impl, "_native_c8_scales", None)
+    if scales is None:
+        scales = _native_c8_scales(impl, key_rows, value_rows)
+    if scales is None:
+        return None
+    _native_c8_write(impl, plan, key_rows, value_rows, pages, scales)
+    if plan.decode:
+        from vllm_ascend.attention.paged_c8 import decode_paged_c8
+
+        result = decode_paged_c8(
+            query_rows,
+            pages[0],
+            pages[1],
+            scales.k_aq,
+            scales.v_aq,
+            plan.kernel_block_table,
+            plan.seq_lens,
+            num_heads=impl.num_heads,
+            num_kv_heads=impl.num_kv_heads,
+            block_size=kernel_block_size,
+            softmax_scale=impl.scale,
+        )
+        if plan.identity_rows:
+            output[:token_count].copy_(result)
+        else:
+            output.index_copy_(0, plan.query_rows, result)
+        _record_attention(step, ("int8",), 1, native_c8=True, native_c8_decode=True)
+        return output
+
+    calls = _native_c8_prefill_paged(
+        impl,
+        query,
+        query_rows,
+        key_rows,
+        value_rows,
+        caches,
+        metadata,
+        output,
+        plan,
+        scales,
+        pages,
+        block_size,
+        kernel_block_size,
+    )
+    if calls is not None:
+        _record_attention(step, ("int8",), calls, native_c8=True)
+        return output
+    query_lens = [end - start for start, end in zip([0, *plan.query_ends[:-1]], plan.query_ends, strict=True)]
+    if all(seq_len == query_len for seq_len, query_len in zip(plan.seq_lens, query_lens, strict=True)):
+        keys = key_rows
+        values = value_rows
+    else:
+        dense = _native_c8_dequant_decode_kv(plan, pages, metadata, block_size, scales)
+        if dense is None:
+            return None
+        keys, values = dense
+        step.native_c8_history_gathers += int((step.executed_formats is not None))
+    result = _attention(impl, query_rows, keys, values, plan.query_ends, plan.kv_ends, metadata.attn_mask)
+    if plan.identity_rows:
+        output[:token_count].copy_(result)
+    else:
+        output.index_copy_(0, plan.query_rows, result)
+    _record_attention(step, ("int8",), 1, native_c8=True)
+    return output
+
+
+def _native_c8_to_legacy(impl, step, caches, metadata, block_size: int) -> None:
+    """Convert resident native INT8 pages back to the legacy BF16-row layout.
+
+    This is only used if a request first cached as native INT8 later shares a
+    batch with another format.  The legacy path can then run unchanged.
+    """
+    pages_info = _native_c8_pages(impl, caches, block_size, impl.num_kv_heads, impl.head_size)
+    scales = getattr(impl, "_native_c8_scales", None)
+    if pages_info is None or scales is None:
+        raise RuntimeError("Native INT8 request cannot fall back to the legacy layout without calibrated pages.")
+    pages, _ = pages_info
+    query_ends = metadata.actual_seq_lengths_q
+    seq_lens = metadata.seq_lens_list
+    query_starts = [0, *query_ends[:-1]]
+    table = metadata.block_tables
+    heads = impl.num_kv_heads
+    head_size = impl.head_size
+    raw_keys = pages[0].reshape(-1, heads * head_size)
+    raw_values = pages[1].reshape(-1, heads * head_size)
+    for row, request_id in enumerate(step.request_ids):
+        if _NATIVE_C8_LAYOUTS.get(request_id) != "native":
+            continue
+        query_len = query_ends[row] - query_starts[row]
+        history_len = int(seq_lens[row]) - query_len
+        if history_len > 0:
+            positions = torch.arange(history_len, device=table.device)
+            logical_pages = table[row, positions // block_size].long()
+            offsets = positions % block_size
+            flat_rows = logical_pages * block_size + offsets
+            keys = raw_keys.index_select(0, flat_rows).reshape(-1, heads, head_size).float()
+            values = raw_values.index_select(0, flat_rows).reshape(-1, heads, head_size).float()
+            keys = (keys * scales.k_scale).to(torch.bfloat16)
+            values = (values * scales.v_scale).to(torch.bfloat16)
+            write_quantized(caches[0], logical_pages, offsets, keys, "int8")
+            write_quantized(caches[1], logical_pages, offsets, values, "int8")
+        _NATIVE_C8_LAYOUTS[request_id] = "legacy"
+
+
+def _native_c8_try_dispatch(impl, step, query, key, value, caches, metadata, output, block_size, plan_key):
+    """Route pure-INT8 batches to calibrated native ND pages before legacy gather."""
+    if step.native_c8_fast:
+        return _forward_native_c8(impl, step, query, key, value, caches, metadata, output, plan_key, block_size)
+    if not _native_c8_config_enabled(impl) or step.packed is not None or impl.use_bnsd_kv_cache:
+        return None
+    if key is None or value is None:
+        # Calibration is required before the first write.  A step without K/V
+        # cannot initialize scales, so keep the legacy path.
+        return None
+    int8_requests = [request_id for request_id in step.request_ids if step.formats[request_id][0] == "int8"]
+    if not int8_requests:
+        return None
+    pure_native = len(int8_requests) == len(step.request_ids) and all(
+        not step.formats[request_id][1] for request_id in int8_requests
+    )
+    if not pure_native:
+        if any(_NATIVE_C8_LAYOUTS.get(request_id) == "native" for request_id in int8_requests):
+            _native_c8_to_legacy(impl, step, caches, metadata, block_size)
+        for request_id in int8_requests:
+            _NATIVE_C8_LAYOUTS.setdefault(request_id, "legacy")
+        return None
+    if any(_NATIVE_C8_LAYOUTS.get(request_id) == "legacy" for request_id in int8_requests):
+        return None
+    if block_size != 128:
+        return None
+    result = _forward_native_c8(impl, step, query, key, value, caches, metadata, output, plan_key, block_size)
+    if result is not None:
+        for request_id in int8_requests:
+            _NATIVE_C8_LAYOUTS[request_id] = "native"
+        step.native_c8_fast = True
+    elif any(_NATIVE_C8_LAYOUTS.get(request_id) == "native" for request_id in int8_requests):
+        _native_c8_to_legacy(impl, step, caches, metadata, block_size)
+    return result
+
+
 def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
     """Run mixed attention with the cache path supported by the current batch."""
     if key is None or value is None or len(kv_cache) != 2 or not metadata.causal:
@@ -631,6 +1520,11 @@ def forward_mixed_kv(impl, step, query, key, value, kv_cache, metadata, output):
         raise ValueError("Mixed KV requires four-dimensional ND cache tensors.")
     block_size = caches[0].shape[1]
     plan_key = (id(metadata), block_size)
+    native_result = _native_c8_try_dispatch(
+        impl, step, query, key, value, caches, metadata, output, block_size, plan_key
+    )
+    if native_result is not None:
+        return native_result
     if (
         step.fuse_decode_kv
         and step.packed is None
