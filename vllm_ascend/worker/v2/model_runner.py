@@ -198,6 +198,12 @@ class NPUModelRunner(GPUModelRunner):
         self._mixed_kv_forward_id = 0
         self._packed_kv_addresses: torch.Tensor | None = None
         self._packed_kv_attention_group_id: int | None = None
+        self._shared_kv_int8_map: torch.Tensor | None = None
+        self._shared_kv_bf16_map: torch.Tensor | None = None
+        self._shared_kv_attention_group_id: int | None = None
+        self._shared_kv_subpages: int = 0
+        self._shared_kv_kernel_block_size: int = 128
+        self._shared_kv_manager_block_size: int = 0
         self._mixed_kv_layouts = NativeC8Layouts()
         model_config = getattr(vllm_config, "model_config", None)
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
@@ -543,6 +549,8 @@ class NPUModelRunner(GPUModelRunner):
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
         packed_group_id = getattr(self, "_packed_kv_attention_group_id", None)
+        if packed_group_id is None:
+            packed_group_id = getattr(self, "_shared_kv_attention_group_id", None)
         zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in all_groups for g in groups if g.kv_cache_group_id != packed_group_id),
@@ -596,6 +604,18 @@ class NPUModelRunner(GPUModelRunner):
             self._packed_kv_addresses = torch.empty(
                 (kv_cache_config.num_blocks, packed_bf16_units(self.vllm_config)), dtype=torch.long, device=self.device
             )
+        if self.ascend_config.mixed_kv_cache_config.enabled and self.ascend_config.mixed_kv_cache_config.shared_page_pool:
+            from vllm_ascend.core.mixed_kv_page_pool import shared_subpages_per_manager_block
+
+            self._shared_kv_attention_group_id = packed_attention_group_id(kv_cache_config.kv_cache_groups)
+            group = kv_cache_config.kv_cache_groups[self._shared_kv_attention_group_id]
+            self._shared_kv_manager_block_size = group.block_size
+            self._shared_kv_kernel_block_size = 128
+            self._shared_kv_subpages = shared_subpages_per_manager_block(group.block_size, 128)
+            self._shared_kv_int8_map = torch.zeros(
+                (kv_cache_config.num_blocks, self._shared_kv_subpages), dtype=torch.int32, device=self.device
+            )
+            self._shared_kv_bf16_map = torch.zeros_like(self._shared_kv_int8_map)
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -936,6 +956,13 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                if (
+                    mixed_enabled
+                    and self.ascend_config.mixed_kv_cache_config.shared_page_pool
+                    and not dummy_run
+                    and not is_profile
+                ):
+                    torch.npu.synchronize()
                 forward_seconds = time.perf_counter() - forward_started
                 if mixed_enabled:
                     step = active_mixed_kv_step.get()
@@ -1009,6 +1036,15 @@ class NPUModelRunner(GPUModelRunner):
                                         step.packed.conversions[1].numel()
                                         if step.packed is not None and step.packed.conversions is not None
                                         else 0
+                                    ),
+                                    "shared_page_used_units": (
+                                        step.shared_pages.used_units if step.shared_pages is not None else None
+                                    ),
+                                    "shared_page_capacity_units": (
+                                        step.shared_pages.capacity_units if step.shared_pages is not None else None
+                                    ),
+                                    "shared_page_update_count": (
+                                        step.shared_pages.update_count if step.shared_pages is not None else None
                                     ),
                                 }
                             ),
@@ -1575,6 +1611,21 @@ class NPUModelRunner(GPUModelRunner):
                     if group.manager_cls is FullAttentionManager
                 ),
             )
+            if self._shared_kv_int8_map is not None:
+                from vllm_ascend.attention.mixed_kv import prepare_shared_page_step
+
+                shared_meta = scheduler_output.kv_cache_packed_metadata
+                if shared_meta is None:
+                    raise RuntimeError("The scheduler did not dispatch D1 shared KV page metadata.")
+                assert self._shared_kv_bf16_map is not None
+                step.shared_pages = prepare_shared_page_step(
+                    self._shared_kv_int8_map,
+                    self._shared_kv_bf16_map,
+                    shared_meta,
+                    self._shared_kv_subpages,
+                    self._shared_kv_kernel_block_size,
+                    self._shared_kv_manager_block_size,
+                )
             if self._packed_kv_addresses is not None:
                 packed_meta = scheduler_output.kv_cache_packed_metadata
                 if packed_meta is None:

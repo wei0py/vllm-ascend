@@ -56,6 +56,11 @@ from vllm_ascend.core.mixed_kv_arena import (
     packed_page_bytes,
     use_packed_kv,
 )
+from vllm_ascend.core.mixed_kv_page_pool import (
+    shared_manager_block_bytes,
+    shared_subpages_per_manager_block,
+    use_shared_page_pool,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
@@ -263,6 +268,36 @@ def _packed_kv_config(vllm_config, groups, num_blocks: int) -> KVCacheConfig:
     )
 
 
+def _shared_kv_config(vllm_config, groups, num_blocks: int) -> KVCacheConfig:
+    attention_id = packed_attention_group_id(groups)
+    specs = groups[attention_id].kv_cache_specs
+    recurrent = [group for i, group in enumerate(groups) if i != attention_id]
+    native = _upstream_get_kv_cache_config_from_groups(vllm_config, recurrent, num_blocks)
+    num_units = num_blocks - 1
+    if num_units < 1:
+        raise ValueError("Insufficient budget for one D1 shared KV manager page.")
+    attention_bytes = num_units * sum(shared_manager_block_bytes(spec) for spec in specs.values())
+    total_bytes = attention_bytes + (native.kv_cache_tensors[0].size if native.kv_cache_tensors else 0)
+    tensors = []
+    offset = 0
+    for name, spec in specs.items():
+        stride = shared_manager_block_bytes(spec)
+        layer_size = num_units * stride
+        tensors.append(
+            KVCacheTensor(size=total_bytes, layers=[name], layer_stride=layer_size, block_stride=stride, offset=offset)
+        )
+        offset += layer_size
+    tensors.extend(
+        replace(tensor, size=total_bytes, offset=attention_bytes + tensor.offset) for tensor in native.kv_cache_tensors
+    )
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=native.prefix_cache_retention_interval,
+    )
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -340,6 +375,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         ]
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
+        if use_shared_page_pool(vllm_config):
+            return _shared_kv_config(vllm_config, kv_cache_groups, num_blocks)
         if use_packed_kv(vllm_config):
             return _packed_kv_config(vllm_config, kv_cache_groups, num_blocks)
         if is_qsa_hisparse_enabled(vllm_config):
@@ -409,6 +446,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
     ) -> int | None:
         """Return the device memory cost per global block ID."""
+        if use_shared_page_pool(vllm_config):
+            attention_id = packed_attention_group_id(kv_cache_groups)
+            attention = kv_cache_groups[attention_id]
+            recurrent = [group for i, group in enumerate(kv_cache_groups) if i != attention_id]
+            recurrent_bytes = _upstream_pool_bytes_per_block(vllm_config, recurrent) if recurrent else 0
+            subpages = shared_subpages_per_manager_block(attention.block_size)
+            address_bytes = 8 * subpages * 2
+            return (
+                address_bytes
+                + recurrent_bytes
+                + sum(shared_manager_block_bytes(spec) for spec in attention.kv_cache_specs.values())
+            )
         if use_packed_kv(vllm_config):
             attention_id = packed_attention_group_id(kv_cache_groups)
             attention = kv_cache_groups[attention_id]

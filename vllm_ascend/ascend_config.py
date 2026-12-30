@@ -675,6 +675,7 @@ class MixedKVCacheConfig:
     paged_qdq: bool = False
     native_int8_decode: bool = False
     split_mixed_layout: bool = False
+    shared_page_pool: bool = False
     native_int8_calibration_file: str | None = None
     native_int8_capture_file: str | None = None
     downshift_watermark: float = Field(default=0.85, ge=0.0, le=1.0)
@@ -697,6 +698,12 @@ class MixedKVCacheConfig:
             raise ValueError("native_int8_calibration_file requires native_int8_decode.")
         if self.native_int8_capture_file is not None and not self.native_int8_decode:
             raise ValueError("native_int8_capture_file requires native_int8_decode.")
+        if self.shared_page_pool and (
+            not self.native_int8_decode or self.packed_pages or self.split_mixed_layout
+        ):
+            raise ValueError(
+                "shared_page_pool requires native_int8_decode on fixed pages with split_mixed_layout off."
+            )
         return self
 
 

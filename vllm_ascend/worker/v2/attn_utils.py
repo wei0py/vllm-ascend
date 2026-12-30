@@ -98,6 +98,11 @@ from vllm_ascend.core.kv_cache_interface import (
     requires_padded_page_layout,
 )
 from vllm_ascend.core.mixed_kv_arena import packed_bf16_units, packed_unit_row_width, use_packed_kv
+from vllm_ascend.core.mixed_kv_page_pool import (
+    SharedCacheViews,
+    shared_subpages_per_manager_block,
+    use_shared_page_pool,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1739,6 +1744,65 @@ def _allocate_packed_kv_cache(kv_cache_config, device, bf16_units=2) -> dict[str
     return caches
 
 
+def _allocate_shared_page_kv_cache(kv_cache_config, device) -> dict[str, Any]:
+    """Allocate D1 shared BF16/INT8 page backing and attach both FIA views."""
+    layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
+    descriptors = kv_cache_config.kv_cache_tensors
+    backing = torch.empty(descriptors[0].size, dtype=torch.uint8, device=device)
+    caches: dict[str, Any] = {}
+    recurrent_offset = backing.numel()
+    for descriptor in descriptors:
+        for layer_index, name in enumerate(descriptor.layers):
+            spec = layer_specs[name]
+            start = descriptor.offset + layer_index * descriptor.layer_stride
+            if isinstance(spec, MambaSpec):
+                recurrent_offset = min(recurrent_offset, start)
+                num_blocks = kv_cache_config.num_blocks
+                span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
+                raw = backing.narrow(0, start, span)
+                shapes = [(num_blocks, *shape) for shape in spec.shapes]
+                caches[name] = create_cache_component_views(raw, shapes, spec.dtypes, descriptor.block_stride)
+                continue
+            subpages = shared_subpages_per_manager_block(spec.block_size)
+            capacity_units = (kv_cache_config.num_blocks - 1) * subpages * 2
+            raw = backing.narrow(0, start, descriptor.layer_stride)
+            kernel_block_size = 128
+            kv_heads = spec.num_kv_heads
+            head_size = spec.head_size
+            raw_view = raw.view(torch.int8).view(
+                2, capacity_units, kernel_block_size, kv_heads, head_size
+            )
+            k_int8 = raw_view[0].reshape(capacity_units, kernel_block_size, kv_heads * head_size)
+            v_int8 = raw_view[1].reshape(capacity_units, kernel_block_size, kv_heads * head_size)
+            bf16_pages = capacity_units // 2
+            page_elems = kernel_block_size * kv_heads * head_size
+            k_bf16 = (
+                raw_view[0].reshape(-1)[: bf16_pages * page_elems * 2]
+                .view(torch.bfloat16)
+                .view(bf16_pages, kernel_block_size, kv_heads, head_size)
+            )
+            v_bf16 = (
+                raw_view[1].reshape(-1)[: bf16_pages * page_elems * 2]
+                .view(torch.bfloat16)
+                .view(bf16_pages, kernel_block_size, kv_heads, head_size)
+            )
+            views = SharedCacheViews(
+                k_int8=k_int8,
+                v_int8=v_int8,
+                k_bf16=k_bf16,
+                v_bf16=v_bf16,
+                capacity_units=capacity_units,
+                subpages=subpages,
+                kernel_block_size=kernel_block_size,
+            )
+            k_bf16._d1_shared_views = views
+            v_bf16._d1_shared_views = views
+            caches[name] = (k_bf16, v_bf16)
+    if recurrent_offset < backing.numel():
+        backing[recurrent_offset:].zero_()
+    return caches
+
+
 def allocate_kv_cache_main(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1757,6 +1821,10 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
+    if use_shared_page_pool(vllm_config):
+        if get_shared_kv_cache_layers(vllm_config):
+            raise ValueError("D1 shared KV requires dedicated cache ownership for each attention layer.")
+        return _allocate_shared_page_kv_cache(kv_cache_config, device)
     if use_packed_kv(vllm_config):
         if get_shared_kv_cache_layers(vllm_config):
             raise ValueError("Packed KV requires dedicated cache ownership for each attention layer.")
