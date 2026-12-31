@@ -193,18 +193,29 @@ def test_native_c8_resolve_target_descriptor_uses_uniform_decode_args():
     assert seen["kwargs"] == {"max_query_len": 1, "num_ubatches": 1}
 
 
-def test_native_c8_peer_coordination_failure_aborts(monkeypatch):
+def test_native_c8_peer_coordination_failure_falls_back_and_recovers(monkeypatch):
     import vllm.distributed.parallel_state as parallel_state
 
-    class BrokenGroup:
+    class FlakyGroup:
         world_size = 2
 
-        def all_reduce(self, _flag):
-            raise RuntimeError("communication failure")
+        def __init__(self):
+            self.calls = 0
 
+        def all_reduce(self, flag):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("communication failure")
+            return flag * 2.0
+
+    group = FlakyGroup()
     runner = _runner()
     del runner._native_c8_graph_all_ranks_ok
     runner.device = torch.device("cpu")
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: BrokenGroup())
-    with pytest.raises(RuntimeError, match="peer coordination failed"):
-        runner._native_c8_graph_all_ranks_ok(True)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    assert runner._native_c8_graph_all_ranks_ok(True) is False
+    assert "communication failure" in runner._native_c8_sync_last["error"]
+    # Next step re-runs dynamic coordination and recovers in place.
+    assert runner._native_c8_graph_all_ranks_ok(True) is True
+    assert runner._native_c8_sync_last["calls"] == 1
+    assert runner._native_c8_sync_last["value"] >= 2.0

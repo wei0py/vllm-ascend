@@ -1363,9 +1363,17 @@ class NPUModelRunner(GPUModelRunner):
             }
             return value >= float(world)
         except Exception as exc:
-            # Communication failure must abort the step instead of letting
-            # ranks diverge on their local graph capability.
-            raise RuntimeError("Native INT8 graph peer coordination failed") from exc
+            # Communication failure cannot establish a safe graph consensus.
+            # Conservatively abort the graph decision for this step on this
+            # rank (fall back to eager), record the error, and let the next
+            # step re-run dynamic coordination so the process can recover in
+            # place without any rank promoting its local result to a graph.
+            self._native_c8_sync_last = {
+                "calls": 1,
+                "error": f"{type(exc).__name__}: {exc}",
+                "total_seconds": round(time.perf_counter() - started, 6) if "started" in locals() else None,
+            }
+            return False
 
     def _mixed_kv_native_c8_graph_supports(self, req_count: int) -> bool:
         manager = getattr(self, "cudagraph_manager", None)
