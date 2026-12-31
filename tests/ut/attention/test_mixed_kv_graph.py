@@ -128,11 +128,25 @@ def test_configure_mixed_kv_relaxes_only_enforce_eager_for_graph_decode():
         graph = config(enforce_eager=False)
         configure_mixed_kv(graph, ascend_config(graph_decode=True))
         assert graph.additional_config["mixed_kv_cache_config"]["graph_decode"] is True
+        assert graph.scheduler_config.scheduler_cls.endswith("MixedKVScheduler")
+        assert not graph.scheduler_config.scheduler_cls.endswith("AsyncMixedKVScheduler")
 
+        async_graph = config(enforce_eager=False, async_scheduling=True)
+        configure_mixed_kv(async_graph, ascend_config(graph_decode=True))
+        assert async_graph.scheduler_config.scheduler_cls.endswith("AsyncMixedKVScheduler")
+
+        packed_async = config(enforce_eager=False, async_scheduling=True)
         with pytest.raises(ValueError, match="--no-async-scheduling"):
             configure_mixed_kv(
-                config(enforce_eager=False, async_scheduling=True),
-                ascend_config(graph_decode=True),
+                packed_async,
+                SimpleNamespace(
+                    mixed_kv_cache_config=MixedKVCacheConfig(
+                        enabled=True, graph_decode=True, packed_pages=True
+                    ),
+                    enable_kv_nz=False,
+                    scheduler_config=SimpleNamespace(enable_balance_scheduling=False),
+                    sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                ),
             )
 
 
@@ -314,3 +328,30 @@ def test_gather_batch_req_state_keeps_pure_bf16_decode_graph_eligible():
     assert result.decode_graph_eligible is True
     assert uniform_token_count == 1
     assert runner._mixed_kv_pending_graph_reason is None
+
+
+def test_async_mixed_kv_scheduler_rejects_auto_precision():
+    from vllm.exceptions import VLLMValidationError
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    from vllm_ascend.core.mixed_kv_scheduler import AsyncMixedKVScheduler, MixedKVScheduler
+
+    assert issubclass(AsyncMixedKVScheduler, (MixedKVScheduler, AsyncScheduler))
+    scheduler = object.__new__(MixedKVScheduler)
+    scheduler.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True)
+    )
+    request = SimpleNamespace(
+        sampling_params=SimpleNamespace(extra_args={"kv_cache_precision": "auto"})
+    )
+    with (
+        patch("vllm.v1.core.sched.scheduler.Scheduler.add_request") as base_add,
+        pytest.raises(VLLMValidationError, match="--no-async-scheduling"),
+    ):
+        MixedKVScheduler.add_request(scheduler, request)
+    base_add.assert_not_called()
+
+    scheduler.vllm_config.scheduler_config.async_scheduling = False
+    with patch("vllm.v1.core.sched.scheduler.Scheduler.add_request") as base_add:
+        MixedKVScheduler.add_request(scheduler, request)
+    base_add.assert_called_once_with(request)
