@@ -7,6 +7,7 @@ from functools import partial
 from vllm.exceptions import VLLMValidationError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import KVCachePackedMetadata
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
@@ -163,6 +164,27 @@ class MixedKVScheduler(Scheduler):
                 manager.downshift(request)
 
 
+    def add_request(self, request) -> None:
+        if (
+            self.vllm_config.scheduler_config.async_scheduling
+            and request_precision(request.sampling_params) == "auto"
+        ):
+            raise VLLMValidationError(
+                "kv_cache_precision=auto requires synchronous MixedKV scheduling; "
+                "start with --no-async-scheduling for auto downshift",
+                parameter=REQUEST_KEY,
+                value="auto",
+            )
+        super().add_request(request)
+
+
+class AsyncMixedKVScheduler(MixedKVScheduler, AsyncScheduler):
+    """Fixed-page explicit-precision MixedKV with native async scheduling.
+
+    Only fixed-page requests with an explicit single precision are accepted
+    here; auto downshift/conversion stays on the synchronous scheduler.
+    """
+
 def configure_mixed_kv(config, ascend_config) -> None:
     import torch
 
@@ -178,12 +200,15 @@ def configure_mixed_kv(config, ascend_config) -> None:
         "Ascend 910B/910C": get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3),
         "--dtype bfloat16 --kv-cache-dtype auto": model.dtype == torch.bfloat16 and cache.cache_dtype == "auto",
         **({} if mixed.graph_decode else {"--enforce-eager": model.enforce_eager}),
-        "--no-async-scheduling": scheduler.async_scheduling is False,
+        "fixed-page MixedKV for async scheduling (or --no-async-scheduling)": (
+            scheduler.async_scheduling is False or not mixed.packed_pages
+        ),
         "--no-enable-prefix-caching": not cache.enable_prefix_caching,
         "standard scheduler": scheduler.scheduler_cls
         in (
             None,
             "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler",
+            "vllm_ascend.core.mixed_kv_scheduler.AsyncMixedKVScheduler",
         )
         and not ascend_config.scheduler_config.enable_balance_scheduling,
         "TP=PP=DP=PCP=DCP=1 (or TP=2 with graph_decode)": (
@@ -228,4 +253,7 @@ def configure_mixed_kv(config, ascend_config) -> None:
     additional["packed_pages"] = mixed.packed_pages
     additional["packed_int4"] = mixed.packed_int4
     additional["graph_decode"] = mixed.graph_decode
-    scheduler.scheduler_cls = "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler"
+    if scheduler.async_scheduling:
+        scheduler.scheduler_cls = "vllm_ascend.core.mixed_kv_scheduler.AsyncMixedKVScheduler"
+    else:
+        scheduler.scheduler_cls = "vllm_ascend.core.mixed_kv_scheduler.MixedKVScheduler"

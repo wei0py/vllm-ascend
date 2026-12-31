@@ -149,6 +149,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             tp_rank, _ = self.model_runner._mixed_kv_trace_parallel_rank()
             if tp_rank == int(mismatch_rank):
                 return False
+        missing_rank = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISSING_TARGET_TP_RANK")
+        if missing_rank is not None:
+            tp_rank, _ = self.model_runner._mixed_kv_trace_parallel_rank()
+            missing_reqs = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISSING_TARGET_REQS")
+            if tp_rank == int(missing_rank) and (
+                missing_reqs is None or desc.num_reqs == int(missing_reqs)
+            ):
+                return False
         graph = self.native_c8_graphs.get(desc)
         info = self.native_c8_graph_info.get(desc)
         if graph is None or info is None or not isinstance(graph, UpdatableGraph):
@@ -163,6 +171,40 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             and len(graph.tasks) == expected
         )
 
+    def _select_descriptor(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        """Pure parent descriptor selection shared by dispatch and precheck."""
+        return super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len=max_query_len,
+            num_ubatches=num_ubatches,
+        )
+
+    def resolve_target_descriptor(self, req_count: int) -> BatchExecutionDescriptor:
+        """Descriptor that a uniform single-token decode of req_count will dispatch.
+
+        Native INT8 eligibility must be decided against this exact descriptor
+        on every rank, not merely against any larger captured shape.
+        """
+        return self._select_descriptor(
+            req_count,
+            req_count,
+            1,
+            0,
+            max_query_len=1,
+            num_ubatches=1,
+        )
+
     def dispatch(
         self,
         num_reqs: int,
@@ -172,7 +214,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         max_query_len: int | None = None,
         num_ubatches: int = 1,
     ) -> BatchExecutionDescriptor:
-        desc = super().dispatch(
+        desc = self._select_descriptor(
             num_reqs,
             num_tokens,
             uniform_token_count,

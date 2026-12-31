@@ -144,3 +144,142 @@ def test_fallback_reason_native_int8_graph_guards(monkeypatch):
     runner_peer = _runner()
     runner_peer._native_c8_graph_all_ranks_ok = lambda ok: False
     assert runner_peer._mixed_kv_graph_fallback_reason(output, state) == "native_c8_graph_peer_unavailable"
+
+
+def test_native_c8_precheck_validates_exact_target_descriptor_not_larger_shape():
+    from vllm.v1.worker.gpu.cudagraph_utils import CUDAGraphMode
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Desc:
+        cg_mode: object
+        uniform_token_count: int
+        num_reqs: int
+        num_tokens: int
+
+    runner = _runner()
+    del runner._mixed_kv_native_c8_graph_supports
+    target = _Desc(CUDAGraphMode.FULL, 1, 4, 4)
+    larger = _Desc(CUDAGraphMode.FULL, 1, 8, 8)
+    manager = SimpleNamespace(
+        resolve_target_descriptor=lambda _count: target,
+        native_c8_graphs={larger: object()},
+        _native_c8_graph_descriptor_valid=lambda desc: desc == larger,
+    )
+    runner.cudagraph_manager = manager
+    # The larger shape is valid, but dispatch would execute the exact target
+    # shape (4 requests), which is missing: precheck must fail locally.
+    assert runner._mixed_kv_native_c8_graph_supports(2) is False
+    req_ids = ["a", "b"]
+    formats = {rid: ("int8", False) for rid in req_ids}
+    state, output = _batch_state(req_ids, formats)
+    assert runner._mixed_kv_graph_fallback_reason(output, state) == "native_c8_graph_unavailable"
+
+
+def test_native_c8_resolve_target_descriptor_uses_uniform_decode_args():
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+
+    seen = {}
+
+    class FakeManager:
+        def _select_descriptor(self, *args, **kwargs):
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return "target"
+
+    assert ModelAclGraphManager.resolve_target_descriptor(FakeManager(), 3) == "target"
+    assert seen["args"] == (3, 3, 1, 0)
+    assert seen["kwargs"] == {"max_query_len": 1, "num_ubatches": 1}
+
+
+def test_native_c8_peer_coordination_failure_fails_stop(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    class BrokenGroup:
+        world_size = 2
+
+        def all_reduce(self, _flag):
+            raise RuntimeError("communication failure")
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: BrokenGroup())
+    with pytest.raises(RuntimeError, match="terminating rank for rebuild"):
+        runner._native_c8_graph_all_ranks_ok(True)
+    assert "communication failure" in runner._native_c8_sync_last["error"]
+
+
+def test_native_c8_explicit_missing_graph_consensus_falls_back(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    class FlagGroup:
+        world_size = 2
+
+        def all_reduce(self, flag):
+            return flag.clone()
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: FlagGroup())
+    assert runner._native_c8_graph_all_ranks_ok(False) is False
+    assert runner._native_c8_sync_last["value"] == 0.0
+    assert "error" not in runner._native_c8_sync_last
+    # One rank capable and one missing is still a known consensus fallback.
+    assert runner._native_c8_graph_all_ranks_ok(True) is False
+    assert runner._native_c8_sync_last["value"] == 1.0
+
+
+def test_native_c8_tp_group_lookup_failure_does_not_return_local_ok(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    runner.vllm_config = SimpleNamespace(
+        attention_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: (_ for _ in ()).throw(RuntimeError("group unavailable")),
+    )
+    with pytest.raises(RuntimeError, match="TP group unavailable"):
+        runner._native_c8_graph_all_ranks_ok(True)
+
+    runner.vllm_config.parallel_config.tensor_parallel_size = 1
+    assert runner._native_c8_graph_all_ranks_ok(True) is True
+
+
+def test_native_c8_sync_timeout_triggers_fail_stop(monkeypatch):
+    import threading
+    import time
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    class SlowGroup:
+        world_size = 2
+
+        def all_reduce(self, flag):
+            time.sleep(0.25)
+            return flag * 2.0
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    called = threading.Event()
+    reasons = []
+
+    def fail_stop(reason):
+        reasons.append(reason)
+        called.set()
+
+    runner._native_c8_sync_fail_stop = fail_stop
+    monkeypatch.setenv("VLLM_ASCEND_NATIVE_C8_SYNC_TIMEOUT_S", "0.05")
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SlowGroup())
+    assert runner._native_c8_graph_all_ranks_ok(True) is True
+    assert called.wait(1.0)
+    assert reasons and "exceeded" in reasons[0]
