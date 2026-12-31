@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+import os
 import time
 from functools import partial
 
@@ -82,12 +84,131 @@ class MixedKVScheduler(Scheduler):
             self.kv_cache_manager_cls = partial(PackedKVCacheManager, bf16_units=4 if self.mixed_kv.packed_int4 else 2)
         super().__init__(vllm_config, *args, **kwargs)
         self.downshifted_requests: set[str] = set()
+        self._same_precision_wait_s = self.mixed_kv.same_precision_wait_ms / 1000.0
+        self._schedule_trace_path = os.getenv("VLLM_ASCEND_MIXED_KV_SCHED_TRACE")
+
+    def _request_class(self, request) -> str | None:
+        precision = request_precision(request.sampling_params)
+        return precision if precision in ("bf16", "int8") else None
+
+    def _reorder_waiting_for_same_precision(self) -> dict:
+        """Default-off bounded preference for same-precision waiting requests.
+
+        Only ordering of explicit bf16/int8 WAITING requests is changed. Running
+        requests, preemption and per-request precision are untouched. Ordering
+        is restored to the original fair order once the oldest waiting request
+        reaches the configured wait budget, when the running batch is mixed, or
+        when no waiting request shares the preferred precision.
+        """
+        info = {
+            "enabled": self._same_precision_wait_s > 0,
+            "preferred": None,
+            "reordered": False,
+            "oldest_wait_ms": None,
+            "budget_ms": round(self._same_precision_wait_s * 1000, 3),
+        }
+        if self._same_precision_wait_s <= 0:
+            return info
+        if getattr(self, "policy", None) is not None and getattr(self.policy, "name", str(self.policy)) != "FCFS":
+            return info
+        if getattr(self, "cache_aware_window", 0):
+            return info
+        waiting = list(self.waiting)
+        if len(waiting) < 2:
+            return info
+        waiting_precisions = [self._request_class(request) for request in waiting]
+        if any(precision is None for precision in waiting_precisions):
+            return info
+        running_precisions = [self._request_class(request) for request in self.running]
+        if any(precision is None for precision in running_precisions):
+            return info
+        if running_precisions:
+            if len(set(running_precisions)) != 1:
+                return info
+            preferred = running_precisions[0]
+        else:
+            preferred = waiting_precisions[0]
+        if preferred not in waiting_precisions:
+            info["preferred"] = preferred
+            return info
+        now = time.time()
+        oldest = min(waiting, key=lambda request: request.arrival_time)
+        waited = max(0.0, now - oldest.arrival_time)
+        info["preferred"] = preferred
+        info["oldest_wait_ms"] = round(waited * 1000, 3)
+        info["waiting_by_precision"] = {
+            precision: {
+                "count": waiting_precisions.count(precision),
+                "max_wait_ms": round(
+                    max(now - request.arrival_time for request, p in zip(waiting, waiting_precisions) if p == precision)
+                    * 1000,
+                    3,
+                ),
+            }
+            for precision in sorted(set(waiting_precisions))
+        }
+        if waited >= self._same_precision_wait_s:
+            return info
+        new_order = [
+            request
+            for request, precision in zip(waiting, waiting_precisions)
+            if precision == preferred
+        ] + [
+            request
+            for request, precision in zip(waiting, waiting_precisions)
+            if precision != preferred
+        ]
+        if [request.request_id for request in new_order] == [request.request_id for request in waiting]:
+            return info
+        self.waiting.remove_requests(waiting)
+        self.waiting.prepend_requests(reversed(new_order))
+        info["reordered"] = True
+        info["order_before"] = [
+            [request.request_id, precision]
+            for request, precision in zip(waiting, waiting_precisions)
+        ]
+        info["order_after"] = [
+            [request.request_id, self._request_class(request)] for request in new_order
+        ]
+        return info
+
+    def _trace_schedule(self, info: dict, output, formats: dict) -> None:
+        if not self._schedule_trace_path or not output.num_scheduled_tokens:
+            return
+        now = time.time()
+        entry = dict(info)
+        entry["step"] = getattr(self, "current_step", 0) + 1
+        entry["running_by_precision"] = {
+            precision: sum(
+                1 for request in self.running if self._request_class(request) == precision
+            )
+            for precision in ("bf16", "int8")
+        }
+        entry["admitted"] = {
+            request_id: {
+                "precision": formats.get(request_id, [None])[0],
+                "wait_ms": round(
+                    max(0.0, now - self.requests[request_id].arrival_time) * 1000, 3
+                )
+                if request_id in self.requests
+                else None,
+            }
+            for request_id in output.num_scheduled_tokens
+        }
+        try:
+            with open(self._schedule_trace_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def schedule(self, throttle_prefills: bool = False):
         manager = self.kv_cache_manager
         packed = isinstance(manager, PackedKVCacheManager)
         if packed:
             self._reclaim_packed_pages(manager)
+            order_info = None
+        else:
+            order_info = self._reorder_waiting_for_same_precision()
         output = super().schedule(throttle_prefills)
         if packed:
             manager.downshifted_requests.difference_update(output.finished_req_ids)
@@ -104,6 +225,8 @@ class MixedKVScheduler(Scheduler):
 
         self.downshifted_requests.difference_update(output.finished_req_ids)
         if not output.num_scheduled_tokens:
+            if order_info is not None and self._schedule_trace_path:
+                self._trace_schedule(order_info, output, {})
             return output
 
         formats = {}
@@ -130,6 +253,8 @@ class MixedKVScheduler(Scheduler):
                 effective = "bf16"
             formats[request_id] = (effective, convert)
         output.kv_cache_request_formats = formats
+        if order_info is not None and self._schedule_trace_path:
+            self._trace_schedule(order_info, output, formats)
         return output
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
