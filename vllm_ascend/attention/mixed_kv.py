@@ -120,6 +120,23 @@ class NativeC8PrefillPlan:
 
 
 @dataclass
+class BF16PagedPart:
+    token_rows: torch.Tensor
+    block_table: torch.Tensor
+    query_ends: list[int]
+    kv_lens: list[int]
+    decode: bool
+    effective_rows: list[int] = field(default_factory=list)
+
+
+@dataclass
+class BF16PagedPlan:
+    write_rows: torch.Tensor
+    write_slots_i32: torch.Tensor
+    parts: list[BF16PagedPart] = field(default_factory=list)
+
+
+@dataclass
 class NativeC8Plan:
     query_rows: torch.Tensor
     query_ends: list[int]
@@ -255,6 +272,10 @@ class MixedKVStep:
     native_c8_native_fia_calls: int = 0
     native_c8_legacy_fia_calls: int = 0
     native_c8_mixed_layers: int = 0
+    paged_mixed_decode_layers: int = 0
+    paged_mixed_decode_fia_calls: int = 0
+    paged_mixed_decode_bf16_tokens: int = 0
+    bf16_paged_plans: dict[tuple, "BF16PagedPlan | None"] = field(default_factory=dict)
     native_c8_fallback_reasons: dict[str, int] = field(default_factory=dict)
     native_c8_layer_events: list[dict] = field(default_factory=list)
     native_failed_request_ids: tuple[str, ...] = ()
@@ -952,6 +973,10 @@ def _native_c8_config_enabled(impl) -> bool:
 
 def _native_c8_split_enabled(impl) -> bool:
     return bool(_native_c8_config(impl).get("split_mixed_layout", False))
+
+
+def _paged_mixed_decode_enabled(impl) -> bool:
+    return bool(_native_c8_config(impl).get("paged_mixed_decode", False))
 
 
 def _native_c8_calibration_file(impl) -> str | None:
@@ -1844,19 +1869,23 @@ def _get_bf16_paged_views(impl, caches, block_size: int):
     return views
 
 
-def _write_bf16_prefill_cache(caches, plan: NativeC8Plan, key_rows: torch.Tensor, value_rows: torch.Tensor) -> None:
+def _write_bf16_cache_slots(caches, key_rows: torch.Tensor, value_rows: torch.Tensor, slots_i32: torch.Tensor) -> None:
     import torch_npu
 
-    if plan.write_slots_i32 is None:
-        plan.write_slots_i32 = plan.write_slots.to(torch.int32).contiguous()
     torch_npu.npu_scatter_pa_kv_cache(
         key=key_rows,
         value=value_rows,
         key_cache=caches[0],
         value_cache=caches[1],
-        slot_mapping=plan.write_slots_i32,
+        slot_mapping=slots_i32,
         cache_mode="Norm",
     )
+
+
+def _write_bf16_prefill_cache(caches, plan: NativeC8Plan, key_rows: torch.Tensor, value_rows: torch.Tensor) -> None:
+    if plan.write_slots_i32 is None:
+        plan.write_slots_i32 = plan.write_slots.to(torch.int32).contiguous()
+    _write_bf16_cache_slots(caches, key_rows, value_rows, plan.write_slots_i32)
 
 def _paged_bf16_attention(
     impl,
@@ -1868,6 +1897,8 @@ def _paged_bf16_attention(
     kv_lens,
     mask,
     block_size: int,
+    *,
+    decode: bool = False,
 ):
     import torch_npu
 
@@ -1883,8 +1914,8 @@ def _paged_bf16_attention(
         actual_seq_lengths=query_ends,
         actual_seq_lengths_kv=kv_lens,
         block_table=block_table,
-        atten_mask=mask,
-        sparse_mode=3,
+        atten_mask=None if decode else mask,
+        sparse_mode=0 if decode else 3,
     )
     return result
 
@@ -2513,6 +2544,131 @@ def _native_c8_record_layer_event(
     )
 
 
+def _make_bf16_paged_plan(step, metadata, block_size: int, request_rows: tuple[int, ...] | None) -> BF16PagedPlan | None:
+    """Build once-per-step BF16 subset row/table/write plan for paged direct reads."""
+    count = len(step.request_ids)
+    query_ends_all = metadata.actual_seq_lengths_q
+    seq_lens_all = metadata.seq_lens_list
+    if not count or len(query_ends_all) != count or len(seq_lens_all) != count:
+        return None
+    selected = tuple(range(count)) if request_rows is None else tuple(request_rows)
+    if not selected:
+        return None
+    query_starts = [0, *query_ends_all[:-1]]
+    table = metadata.block_tables
+    if table is None or table.shape[0] < count or metadata.slot_mapping is None:
+        return None
+    write_rows: list[int] = []
+    decode_entries: list[tuple[list[int], int, int, int]] = []
+    prefill_entries: list[tuple[list[int], int, int, int]] = []
+    for row in selected:
+        request_id = step.request_ids[row]
+        precision, convert = step.formats[request_id]
+        if precision != "bf16" or convert:
+            return None
+        start, end = query_starts[row], query_ends_all[row]
+        query_len = end - start
+        kv_len = int(seq_lens_all[row])
+        if query_len <= 0 or kv_len < query_len:
+            return None
+        rows = list(range(start, end))
+        write_rows.extend(rows)
+        if query_len == 1:
+            decode_entries.append((rows, row, 1, kv_len))
+        else:
+            prefill_entries.append((rows, row, query_len, kv_len))
+    if not write_rows:
+        return None
+    write_row_tensor = _indices(write_rows, metadata.slot_mapping)
+    slots = metadata.slot_mapping.index_select(0, write_row_tensor).to(torch.int32).contiguous()
+    parts: list[BF16PagedPart] = []
+    for entries, decode in ((decode_entries, True), (prefill_entries, False)):
+        if not entries:
+            continue
+        rows_concat: list[int] = []
+        effective: list[int] = []
+        query_ends: list[int] = []
+        kv_lens: list[int] = []
+        for rows, row, query_len, kv_len in entries:
+            rows_concat.extend(rows)
+            effective.append(row)
+            query_ends.append((query_ends[-1] if query_ends else 0) + query_len)
+            kv_lens.append(kv_len)
+        block_table = table.index_select(0, _indices(effective, table)).to(torch.int32).contiguous()
+        parts.append(
+            BF16PagedPart(
+                _indices(rows_concat, metadata.slot_mapping),
+                block_table,
+                query_ends,
+                kv_lens,
+                decode,
+                effective,
+            )
+        )
+    return BF16PagedPlan(write_row_tensor, slots, parts)
+
+
+def _forward_bf16_paged_subset(
+    impl,
+    step,
+    query,
+    key,
+    value,
+    caches,
+    metadata,
+    output,
+    block_size: int,
+    plan_key,
+    request_rows: tuple[int, ...] | None,
+) -> int | None:
+    """Direct paged BF16 read/write for the BF16 subset of a mixed step."""
+    if step.packed is not None or not _paged_mixed_decode_enabled(impl):
+        return None
+    views = _get_bf16_paged_views(impl, caches, block_size)
+    if views is None:
+        return None
+    cache_key = (plan_key, request_rows)
+    if cache_key not in step.bf16_paged_plans:
+        step.bf16_paged_plans[cache_key] = _make_bf16_paged_plan(step, metadata, block_size, request_rows)
+    plan = step.bf16_paged_plans[cache_key]
+    if plan is None:
+        return None
+    key_rows = key.index_select(0, plan.write_rows)
+    value_rows = value.index_select(0, plan.write_rows)
+    if not key_rows.is_contiguous():
+        key_rows = key_rows.contiguous()
+    if not value_rows.is_contiguous():
+        value_rows = value_rows.contiguous()
+    _write_bf16_cache_slots(caches, key_rows, value_rows, plan.write_slots_i32)
+    fia_calls = 0
+    total_tokens = 0
+    for part in plan.parts:
+        part_query = query.index_select(0, part.token_rows)
+        if not part_query.is_contiguous():
+            part_query = part_query.contiguous()
+        if part.query_ends[-1] != part_query.shape[0]:
+            return None
+        result = _paged_bf16_attention(
+            impl,
+            part_query,
+            views[0],
+            views[1],
+            part.block_table,
+            part.query_ends,
+            part.kv_lens,
+            None if part.decode else metadata.attn_mask,
+            block_size,
+            decode=part.decode,
+        )
+        output.index_copy_(0, part.token_rows, result)
+        fia_calls += 1
+        total_tokens += int(part.token_rows.numel())
+    step.paged_mixed_decode_layers += 1
+    step.paged_mixed_decode_fia_calls += fia_calls
+    step.paged_mixed_decode_bf16_tokens += total_tokens
+    return fia_calls
+
+
 def _forward_legacy_subset(
     impl,
     step,
@@ -2529,6 +2685,23 @@ def _forward_legacy_subset(
     allow_fused: bool,
     converted_hint: bool = False,
 ) -> int:
+    if _paged_mixed_decode_enabled(impl):
+        paged_fia = _forward_bf16_paged_subset(
+            impl,
+            step,
+            query,
+            key,
+            value,
+            caches,
+            metadata,
+            output,
+            block_size,
+            plan_key,
+            request_rows,
+        )
+        if paged_fia is not None:
+            _record_attention(step, ("bf16",), paged_fia)
+            return paged_fia
     if (
         allow_fused
         and step.fuse_decode_kv
