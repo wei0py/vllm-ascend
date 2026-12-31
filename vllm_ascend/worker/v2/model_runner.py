@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1330,24 +1331,78 @@ class NPUModelRunner(GPUModelRunner):
             return local_reason or "native_c8_graph_peer_unavailable"
         return local_reason
 
+    def _native_c8_get_watchdog(self):
+        watchdog = getattr(self, "_native_c8_watchdog", None)
+        if watchdog is not None:
+            return watchdog
+        cond = threading.Condition()
+        state = {"deadline": None, "reason": None}
+
+        def loop():
+            while True:
+                with cond:
+                    while state["deadline"] is None:
+                        cond.wait()
+                    deadline = state["deadline"]
+                    reason = state["reason"]
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        cond.wait(remaining)
+                        continue
+                self._native_c8_sync_fail_stop(reason or "timeout")
+                return
+
+        threading.Thread(target=loop, name="native-c8-sync-watchdog", daemon=True).start()
+        watchdog = (cond, state)
+        self._native_c8_watchdog = watchdog
+        return watchdog
+
+    def _native_c8_sync_fail_stop(self, reason: str) -> None:
+        # A blocked collective on one rank must not be followed by a local
+        # decision or an infinite wait; terminate this worker for rebuild.
+        logger.error("Native INT8 graph TP coordination timeout/unknown (%s); terminating worker for rebuild", reason)
+        os._exit(86)
+
     def _native_c8_graph_all_ranks_ok(self, local_ok: bool) -> bool:
+        parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
         try:
             from vllm.distributed.parallel_state import get_tp_group
 
             group = get_tp_group()
-        except Exception:
-            # No initialized TP group (single-rank local use or CPU tests).
-            return local_ok
-        try:
             world = int(group.world_size)
-            if world <= 1:
-                return local_ok
-            if os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_SYNC_FAIL_ONCE") and not getattr(
-                self, "_native_c8_test_sync_failed_once", False
-            ):
+        except Exception as exc:
+            configured_tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+            if configured_tp > 1:
+                # TP>1 must never promote a local result when its process
+                # group cannot be obtained.
+                raise RuntimeError(
+                    "Native INT8 graph TP group unavailable; refusing local-only decision"
+                ) from exc
+            return local_ok
+        configured_tp = int(getattr(parallel, "tensor_parallel_size", world) or world)
+        if world <= 1:
+            if configured_tp > 1:
+                raise RuntimeError("Native INT8 graph TP group has world_size=1 for a TP>1 configuration")
+            return local_ok
+        if os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_SYNC_FAIL_ONCE") and not getattr(
+            self, "_native_c8_test_sync_failed_once", False
+        ):
+            fail_rank = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_SYNC_FAIL_TP_RANK")
+            tp_rank, _ = self._mixed_kv_trace_parallel_rank()
+            if fail_rank is None or tp_rank == int(fail_rank):
                 self._native_c8_test_sync_failed_once = True
                 raise RuntimeError("injected peer coordination failure")
-            started = time.perf_counter()
+        started = time.perf_counter()
+        cond, state = self._native_c8_get_watchdog()
+        try:
+            timeout = max(0.05, float(os.getenv("VLLM_ASCEND_NATIVE_C8_SYNC_TIMEOUT_S", "30")))
+        except ValueError:
+            timeout = 30.0
+        with cond:
+            state["deadline"] = time.monotonic() + timeout
+            state["reason"] = f"TP coordination exceeded {timeout}s"
+            cond.notify()
+        try:
             flag = getattr(self, "_native_c8_sync_flag", None)
             if flag is None or flag.device != torch.device(self.device):
                 flag = torch.empty(1, dtype=torch.float32, device=self.device)
@@ -1357,27 +1412,32 @@ class NPUModelRunner(GPUModelRunner):
             reduced_at = time.perf_counter()
             value = float(reduced.item())
             item_at = time.perf_counter()
-            self._native_c8_sync_last = {
-                "calls": 1,
-                "all_reduce_seconds": round(reduced_at - started, 6),
-                "item_seconds": round(item_at - reduced_at, 6),
-                "total_seconds": round(item_at - started, 6),
-                "value": value,
-                "world": world,
-            }
-            return value >= float(world)
         except Exception as exc:
-            # Communication failure cannot establish a safe graph consensus.
-            # Conservatively abort the graph decision for this step on this
-            # rank (fall back to eager), record the error, and let the next
-            # step re-run dynamic coordination so the process can recover in
-            # place without any rank promoting its local result to a graph.
             self._native_c8_sync_last = {
                 "calls": 1,
                 "error": f"{type(exc).__name__}: {exc}",
-                "total_seconds": round(time.perf_counter() - started, 6) if "started" in locals() else None,
+                "total_seconds": round(time.perf_counter() - started, 6),
             }
-            return False
+            # Unknown consensus outcome: fail-stop this rank for rebuild
+            # rather than letting one rank continue on a local decision.
+            raise RuntimeError("Native INT8 graph peer coordination failed; terminating rank for rebuild") from exc
+        finally:
+            with cond:
+                state["deadline"] = None
+                state["reason"] = None
+                cond.notify()
+        self._native_c8_sync_last = {
+            "calls": 1,
+            "all_reduce_seconds": round(reduced_at - started, 6),
+            "item_seconds": round(item_at - reduced_at, 6),
+            "total_seconds": round(item_at - started, 6),
+            "value": value,
+            "world": world,
+        }
+        # Successful collective: all ranks observed the same value.  Only an
+        # explicitly incomplete set of local capabilities yields eager
+        # fallback; unknown communication outcomes have already fail-stopped.
+        return value >= float(world)
 
     def _mixed_kv_native_c8_graph_supports(self, req_count: int) -> bool:
         manager = getattr(self, "cudagraph_manager", None)
