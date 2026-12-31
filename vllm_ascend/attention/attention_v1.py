@@ -49,10 +49,12 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.mixed_kv import (
     active_mixed_kv_step,
+    forward_mixed_graph_capture,
     forward_mixed_kv,
     forward_native_c8_graph_capture,
     forward_packed_warmup,
     get_mixed_kv_capture_format,
+    make_mixed_graph_capture_step,
     make_native_c8_capture_step,
     prepare_paged_qdq,
 )
@@ -1498,7 +1500,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if attn_metadata is None:
             return output.fill_(0)
         capture_format = get_mixed_kv_capture_format() if self.mixed_kv_enabled else None
-        if capture_format == "int8":
+        if capture_format in ("int8", "mixed"):
             if (
                 self.attn_type != AttentionType.DECODER
                 or self.kv_sharing_target_layer_name is not None
@@ -1508,10 +1510,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ):
                 raise ValueError("Mixed KV requires full causal attention with a dedicated cache.")
             if _EXTRA_CTX.capturing:
-                return forward_native_c8_graph_capture(
+                if capture_format == "int8":
+                    return forward_native_c8_graph_capture(
+                        self, query, key, value, kv_cache, attn_metadata, output
+                    )
+                return forward_mixed_graph_capture(
                     self, query, key, value, kv_cache, attn_metadata, output
                 )
-            step = make_native_c8_capture_step(attn_metadata)
+            if capture_format == "int8":
+                step = make_native_c8_capture_step(attn_metadata)
+            else:
+                step = make_mixed_graph_capture_step(attn_metadata)
             return forward_mixed_kv(self, step, query, key, value, kv_cache, attn_metadata, output)
         step = active_mixed_kv_step.get() if self.mixed_kv_enabled else None
         if step is not None and (step.uses_quantized_kv or step.packed is not None):

@@ -1695,6 +1695,270 @@ class NativeC8GraphParamProvider:
         return {"actual_seq_lengths_kv": seq_lens, "block_table": block_table}
 
 
+class MixedGraphParamProvider:
+    """Resolve 4-row precision subset seq_lens from current step metadata."""
+
+    def __init__(self, layer_name: str | None, precision: str, batch_size: int = 4):
+        self.layer_name = layer_name
+        self.precision = precision
+        self.batch_size = batch_size
+
+    def resolve(self, attn_metadata) -> dict:
+        meta = attn_metadata[self.layer_name]
+        seq_lens = list(meta.seq_lens_list)
+        step = active_mixed_kv_step.get()
+        rows: list[int] | None = None
+        if step is not None:
+            candidate = [
+                index
+                for index, request_id in enumerate(step.request_ids)
+                if step.formats.get(request_id, ("bf16", False))[0] == self.precision
+            ]
+            if len(candidate) == self.batch_size:
+                rows = candidate
+        if rows is None:
+            rows = list(range(self.batch_size))
+        values = [int(seq_lens[row]) if row < len(seq_lens) else 1 for row in rows]
+        return {"actual_seq_lengths_kv": values}
+
+
+def make_mixed_graph_capture_step(metadata, batch_size: int = 8) -> MixedKVStep:
+    if batch_size % 2:
+        raise ValueError("Mixed graph capture requires an even batch size.")
+    half = batch_size // 2
+    request_ids = tuple(f"mixed-graph-capture-{index}" for index in range(batch_size))
+    formats = {
+        request_id: ("bf16" if index < half else "int8", False)
+        for index, request_id in enumerate(request_ids)
+    }
+    return MixedKVStep(
+        request_ids,
+        formats,
+        request_ids,
+        optimize_decode=False,
+        fuse_decode_kv=False,
+        fuse_decode_kv_write=False,
+        fuse_decode_int8_wide=False,
+        verify_fused_decode_kv=False,
+        paged_qdq=False,
+        layout_registry=NativeC8Layouts(),
+    )
+
+
+def _bf16_graph_write(views, slots: torch.Tensor, key_rows: torch.Tensor, value_rows: torch.Tensor) -> None:
+    width = int(key_rows.shape[1]) * int(key_rows.shape[2])
+    tokens = int(key_rows.shape[0])
+    safe_slots = slots.clamp_min(0).to(torch.int64)
+    block_size = int(views[0].shape[1])
+    pages = safe_slots // block_size
+    offsets = safe_slots % block_size
+    for view, data in ((views[0], key_rows), (views[1], value_rows)):
+        view.index_put_(
+            (pages, offsets),
+            data.reshape(tokens, width).contiguous(),
+            accumulate=False,
+        )
+
+
+_MIXED_GRAPH_PREPARED: ContextVar[dict | None] = ContextVar("mixed_graph_prepared", default=None)
+
+
+def set_mixed_graph_prepared(prepared: dict):
+    return _MIXED_GRAPH_PREPARED.set(prepared)
+
+
+def reset_mixed_graph_prepared(token) -> None:
+    _MIXED_GRAPH_PREPARED.reset(token)
+
+
+def prepare_mixed_graph_state(layers, block_tables, kv_cache_config, attn_groups=None) -> dict:
+    """Allocate persistent mixed-graph buffers outside ACL graph capture.
+
+    Allocations and initializers created inside capture would otherwise become
+    graph nodes that reset host-updated indices and tables on every replay.
+    """
+    width_by_layer: dict[str, int] = {}
+    for groups in attn_groups or ():
+        for group in groups:
+            table = getattr(group, "kernel_block_table", None)
+            if table is None:
+                continue
+            width = int(table.shape[-1])
+            for name in getattr(group, "layer_names", ()):
+                width_by_layer[str(name)] = width
+    manager_widths: dict[str, int] = {}
+    tables = getattr(block_tables, "block_tables", ())
+    for gi, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
+        if gi >= len(tables):
+            continue
+        width = int(tables[gi].gpu.shape[1])
+        for name in getattr(group, "layer_names", ()):
+            manager_widths[str(name)] = width
+    default_width = max(width_by_layer.values(), default=0)
+    if default_width <= 0:
+        default_width = max(manager_widths.values(), default=0) * 5
+    states: dict[str, dict] = {}
+    device = None
+    for name, layer in layers.items():
+        impl = getattr(layer, "impl", None)
+        if impl is None or not getattr(impl, "mixed_kv_enabled", False):
+            continue
+        kv_cache = getattr(layer, "kv_cache", None)
+        if not (
+            isinstance(kv_cache, (tuple, list))
+            and len(kv_cache) == 2
+            and torch.is_tensor(kv_cache[0])
+            and kv_cache[0].ndim == 4
+            and kv_cache[0].dtype == torch.bfloat16
+        ):
+            continue
+        device = kv_cache[0].device
+        layer_name = str(getattr(impl, "_layer_name", None) or getattr(layer, "layer_name", None) or name)
+        width = width_by_layer.get(str(name), width_by_layer.get(layer_name, default_width))
+        if width <= 0:
+            raise RuntimeError("Mixed graph capture requires block-table width.")
+        states[layer_name] = {
+            "bf_slots": torch.zeros(4, dtype=torch.int32, device=device),
+            "i8_slots": torch.zeros(4, dtype=torch.int32, device=device),
+            "bf_table": torch.zeros((4, width), dtype=torch.int32, device=device),
+            "i8_table": torch.zeros((4, width), dtype=torch.int32, device=device),
+            "bf_lse": torch.empty(1, dtype=torch.bfloat16, device=device),
+            "i8_lse": torch.empty(1, dtype=torch.bfloat16, device=device),
+            "bf_out": torch.empty((4, int(impl.num_heads), int(impl.head_size)), dtype=torch.bfloat16, device=device),
+            "i8_out": torch.empty((4, int(impl.num_heads), int(impl.head_size)), dtype=torch.bfloat16, device=device),
+        }
+    if device is None or not states:
+        raise RuntimeError("Mixed graph capture found no mixed attention layers.")
+    buffers = {
+        "bf_rows": torch.tensor([0, 1, 2, 3], dtype=torch.long, device=device),
+        "i8_rows": torch.tensor([4, 5, 6, 7], dtype=torch.long, device=device),
+    }
+    return {"buffers": buffers, "layers": states}
+
+
+def _mixed_graph_layer_state(graph, impl, metadata, query, pages, kernel_block_size: int, views):
+    layer_name = str(getattr(impl, "_layer_name", None) or getattr(impl, "layer_name", None))
+    prepared = _MIXED_GRAPH_PREPARED.get()
+    if prepared is None:
+        raise RuntimeError("Mixed graph capture requires preallocated persistent buffers.")
+    buffers = prepared["buffers"]
+    graph.mixed_graph_buffers = buffers
+    graph.mixed_graph_layers = prepared["layers"]
+    state = graph.mixed_graph_layers.get(layer_name)
+    if state is None:
+        raise RuntimeError(f"Mixed graph state missing for layer {layer_name!r}.")
+    table = metadata.block_tables
+    if table is None or state["bf_table"].shape[1] != int(table.shape[1]):
+        raise RuntimeError("Mixed graph block-table width mismatch during capture.")
+    return layer_name, buffers, state
+
+
+def forward_mixed_graph_capture(impl, query, key, value, kv_cache, metadata, output):
+    """Capture one 4 BF16 + 4 INT8 decode layer into an ACL graph."""
+    if key is None or value is None:
+        raise RuntimeError("Mixed graph decode requires current K/V rows.")
+    caches = tuple(kv_cache)
+    if len(caches) != 2 or any(cache.ndim != 4 or cache.stride(-1) != 1 for cache in caches):
+        raise RuntimeError("Mixed graph decode requires four-dimensional ND caches.")
+    block_size = caches[0].shape[1]
+    if tuple(query.shape[:1]) != (8,) or key.shape[0] < 8 or value.shape[0] < 8:
+        raise RuntimeError("Mixed graph decode capture requires exactly 8 single-token rows.")
+    pages, kernel_block_size = _native_c8_layer_pages(impl, caches, block_size)
+    if pages is None or kernel_block_size != 128:
+        raise RuntimeError("Mixed graph decode requires 128-token native INT8 pages.")
+    views = _get_bf16_paged_views(impl, caches, block_size)
+    if views is None:
+        raise RuntimeError("Mixed graph decode requires paged BF16 cache views.")
+    scales = getattr(impl, "_native_c8_scales", None)
+    if scales is None:
+        raise RuntimeError("Mixed graph decode requires prepared fixed calibration scales.")
+    graph = get_active_graph()
+    if graph is None:
+        raise RuntimeError("Mixed graph capture requires an active UpdatableGraph.")
+    layer_name, buffers, state = _mixed_graph_layer_state(
+        graph, impl, metadata, query, pages, kernel_block_size, views
+    )
+    if not hasattr(graph, "mixed_graph_capture_info"):
+        graph.mixed_graph_capture_info = {
+            "format": "mixed",
+            "layers": set(),
+            "bf16_tasks": 0,
+            "int8_tasks": 0,
+            "write_calls": 0,
+        }
+    import torch_npu
+
+    bf_rows, i8_rows = buffers["bf_rows"], buffers["i8_rows"]
+    # BF16 subset: direct paged write + TND paged FIA.
+    q_bf = query.index_select(0, bf_rows)
+    k_bf = key.index_select(0, bf_rows)
+    v_bf = value.index_select(0, bf_rows)
+    _bf16_graph_write(views, state["bf_slots"], k_bf, v_bf)
+    out_bf = state["bf_out"]
+    bf_seq_lens = [int(metadata.seq_lens_list[row]) for row in range(4)]
+    bf_kwargs = {
+        "query": q_bf,
+        "key": views[0],
+        "value": views[1],
+        "num_heads": impl.num_heads,
+        "num_key_value_heads": impl.num_kv_heads,
+        "input_layout": "TND",
+        "block_size": kernel_block_size,
+        "scale": impl.scale,
+        "actual_seq_lengths": [1, 2, 3, 4],
+        "actual_seq_lengths_kv": bf_seq_lens,
+        "block_table": state["bf_table"],
+        "atten_mask": None,
+        "sparse_mode": 0,
+        "out": [out_bf, state["bf_lse"]],
+    }
+    register_task(
+        torch_npu.npu_fused_infer_attention_score.out,
+        bf_kwargs,
+        MixedGraphParamProvider(layer_name, "bf16", 4),
+    )
+    # INT8 subset: native graph write + BNSD antiquant FIA.
+    q_i8 = query.index_select(0, i8_rows)
+    k_i8 = key.index_select(0, i8_rows)
+    v_i8 = value.index_select(0, i8_rows)
+    _native_c8_graph_write(state["i8_slots"], k_i8, v_i8, pages, scales)
+    out_i8 = state["i8_out"]
+    i8_seq_lens = [int(metadata.seq_lens_list[row]) for row in range(4, 8)]
+    i8_kwargs = {
+        "query": q_i8.unsqueeze(2),
+        "key": pages[0],
+        "value": pages[1],
+        "key_antiquant_scale": scales.k_aq,
+        "value_antiquant_scale": scales.v_aq,
+        "block_table": state["i8_table"],
+        "actual_seq_lengths_kv": i8_seq_lens,
+        "num_heads": impl.num_heads,
+        "num_key_value_heads": impl.num_kv_heads,
+        "input_layout": "BNSD",
+        "scale": impl.scale,
+        "block_size": kernel_block_size,
+        "antiquant_mode": 0,
+        "key_antiquant_mode": 0,
+        "value_antiquant_mode": 0,
+        "inner_precise": 1,
+        "sparse_mode": 0,
+        "out": [out_i8.unsqueeze(2), state["i8_lse"]],
+    }
+    register_task(
+        torch_npu.npu_fused_infer_attention_score.out,
+        i8_kwargs,
+        MixedGraphParamProvider(layer_name, "int8", 4),
+    )
+    output.index_copy_(0, bf_rows, out_bf)
+    output.index_copy_(0, i8_rows, out_i8)
+    info = graph.mixed_graph_capture_info
+    info["layers"].add(layer_name)
+    info["bf16_tasks"] += 1
+    info["int8_tasks"] += 1
+    info["write_calls"] += 2
+    return output
+
+
 def make_native_c8_capture_step(metadata) -> MixedKVStep:
     """Build a temporary native INT8 step for graph-capture warmup forwards."""
     query_ends = list(getattr(metadata, "actual_seq_lengths_q", None) or ())
