@@ -42,7 +42,11 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.mixed_kv import (
+    active_mixed_kv_step,
+    prepare_mixed_graph_state,
+    reset_mixed_graph_prepared,
     reset_mixed_kv_capture_format,
+    set_mixed_graph_prepared,
     set_mixed_kv_capture_format,
 )
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
@@ -122,6 +126,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         # BF16 graph for INT8 replay.
         self.native_c8_graphs: dict[BatchExecutionDescriptor, Any] = {}
         self.native_c8_graph_info: dict[BatchExecutionDescriptor, dict[str, Any]] = {}
+        # PR #69 M6: one full model graph for a 4 BF16 + 4 INT8 decode batch.
+        self.mixed_graphs: dict[BatchExecutionDescriptor, Any] = {}
+        self.mixed_graph_info: dict[BatchExecutionDescriptor, dict[str, Any]] = {}
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
@@ -136,6 +143,52 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             and mixed.native_int8_decode
             and mixed.native_int8_graph
             and getattr(self.model_runner, "_native_c8_graph_ready", False)
+        )
+
+    def _mixed_graph_enabled(self) -> bool:
+        ascend_config = getattr(self.model_runner, "ascend_config", None)
+        mixed = getattr(ascend_config, "mixed_kv_cache_config", None)
+        if mixed is None:
+            return False
+        return bool(
+            mixed.enabled
+            and mixed.mixed_graph_decode
+            and mixed.graph_decode
+            and mixed.native_int8_decode
+            and mixed.paged_mixed_decode
+            and getattr(self.model_runner, "_mixed_graph_ready", False)
+        )
+
+    def _mixed_graph_descriptor_valid(self, desc: BatchExecutionDescriptor) -> bool:
+        if os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISMATCH"):
+            return False
+        mismatch_rank = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISMATCH_TP_RANK")
+        if mismatch_rank is not None:
+            tp_rank, _ = self.model_runner._mixed_kv_trace_parallel_rank()
+            if tp_rank == int(mismatch_rank):
+                return False
+        missing_rank = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISSING_TARGET_TP_RANK")
+        if missing_rank is not None:
+            tp_rank, _ = self.model_runner._mixed_kv_trace_parallel_rank()
+            missing_reqs = os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_MISSING_TARGET_REQS")
+            if tp_rank == int(missing_rank) and (
+                missing_reqs is None or desc.num_reqs == int(missing_reqs)
+            ):
+                return False
+        graph = self.mixed_graphs.get(desc)
+        info = self.mixed_graph_info.get(desc)
+        if graph is None or info is None or not isinstance(graph, UpdatableGraph):
+            return False
+        expected = int(getattr(self.model_runner, "_mixed_kv_expected_attention_layers_count", 0))
+        return bool(
+            expected > 0
+            and info.get("format") == "mixed"
+            and info.get("attention_layers") == expected
+            and info.get("bf16_tasks") == expected
+            and info.get("int8_tasks") == expected
+            and info.get("write_calls") == 2 * expected
+            and len(graph.tasks) == 2 * expected
+            and len(getattr(graph, "mixed_graph_layers", {})) == expected
         )
 
     def _active_graph_format(self) -> str:
@@ -234,12 +287,24 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
                 )
+        if self._active_graph_format() == "mixed" and desc.cg_mode == CUDAGraphMode.FULL:
+            if not self._mixed_graph_descriptor_valid(desc):
+                self.model_runner._mixed_kv_pending_graph_reason = "mixed_graph_unavailable"
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
         return desc
 
     def release_graphs(self) -> None:
         super().release_graphs()
         self.native_c8_graphs.clear()
         self.native_c8_graph_info.clear()
+        self.mixed_graphs.clear()
+        self.mixed_graph_info.clear()
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -265,6 +330,19 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     self.graphs[desc] = saved_graph
                 else:
                     self.graphs.pop(desc, None)
+        if self._active_graph_format() == "mixed":
+            graph = self.mixed_graphs.get(desc)
+            if graph is None or not self._mixed_graph_descriptor_valid(desc):
+                raise RuntimeError("Mixed BF16/INT8 graph replay requested without a valid captured graph.")
+            saved_graph = self.graphs.get(desc)
+            self.graphs[desc] = graph
+            try:
+                return self._run_fullgraph_current(desc)
+            finally:
+                if saved_graph is not None:
+                    self.graphs[desc] = saved_graph
+                else:
+                    self.graphs.pop(desc, None)
         return self._run_fullgraph_current(desc)
 
     def _run_fullgraph_current(
@@ -275,6 +353,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        if self._active_graph_format() == "mixed":
+            self._update_mixed_graph_buffers(self.graphs[desc], attn_metadata)
         try:
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
             has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
@@ -365,11 +445,160 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     capture_kwargs=capture_kwargs,
                     pcp_manager=pcp_manager,
                 )
+            if self._mixed_graph_enabled():
+                self._capture_mixed_graphs(
+                    model,
+                    model_state,
+                    input_buffers,
+                    intermediate_tensors,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                    lora_capture_hook=lora_capture_hook,
+                    capture_kwargs=capture_kwargs,
+                    pcp_manager=pcp_manager,
+                )
             return result
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def _update_mixed_graph_buffers(self, graph, attn_metadata) -> None:
+        step = active_mixed_kv_step.get()
+        if step is None:
+            raise RuntimeError("Mixed graph replay requires the active MixedKV step.")
+        bf_rows_list: list[int] = []
+        i8_rows_list: list[int] = []
+        for index, request_id in enumerate(step.request_ids):
+            precision, convert = step.formats.get(request_id, ("bf16", False))
+            if convert:
+                raise RuntimeError("Mixed graph replay cannot convert resident precision.")
+            if precision == "bf16":
+                bf_rows_list.append(index)
+            elif precision == "int8":
+                i8_rows_list.append(index)
+            else:
+                raise RuntimeError(f"Mixed graph replay does not support precision {precision!r}.")
+        if len(step.request_ids) != 8 or len(bf_rows_list) != 4 or len(i8_rows_list) != 4:
+            raise RuntimeError("Mixed graph replay requires exactly 4 BF16 + 4 INT8 requests.")
+        buffers = graph.mixed_graph_buffers
+        device = buffers["bf_rows"].device
+        bf_rows = torch.tensor(bf_rows_list, dtype=torch.long, device=device)
+        i8_rows = torch.tensor(i8_rows_list, dtype=torch.long, device=device)
+        buffers["bf_rows"].copy_(bf_rows)
+        buffers["i8_rows"].copy_(i8_rows)
+        for layer_name, state in graph.mixed_graph_layers.items():
+            meta = attn_metadata[layer_name]
+            slots = meta.slot_mapping
+            state["bf_slots"].copy_(slots.index_select(0, bf_rows).to(torch.int32))
+            state["i8_slots"].copy_(slots.index_select(0, i8_rows).to(torch.int32))
+            table = meta.block_tables
+            if table.shape[1] != state["bf_table"].shape[1]:
+                raise RuntimeError("Mixed graph block-table width changed after capture.")
+            state["bf_table"].copy_(table.index_select(0, bf_rows).to(torch.int32))
+            state["i8_table"].copy_(table.index_select(0, i8_rows).to(torch.int32))
+        torch.npu.synchronize()
+
+    def _capture_mixed_graphs(
+        self,
+        model: nn.Module,
+        model_state: ModelState,
+        input_buffers: InputBuffers,
+        intermediate_tensors: IntermediateTensors | None,
+        block_tables: BlockTables,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        *,
+        use_aux_hidden_state_outputs: bool,
+        lora_capture_hook: Callable[[int, int, int], None] | None,
+        capture_kwargs: dict[str, Any],
+        pcp_manager: Any,
+    ) -> None:
+        """Capture one mixed 4 BF16 + 4 INT8 single-token decode graph."""
+        saved_graphs = self.graphs
+        saved_descs = self._capture_descs
+        mixed_descs = {
+            CUDAGraphMode.FULL: [
+                desc
+                for desc in saved_descs.get(CUDAGraphMode.FULL, [])
+                if desc.uniform_token_count == 1 and desc.num_reqs == 8
+            ]
+        }
+        mixed_descs = {mode: descs for mode, descs in mixed_descs.items() if descs}
+        if not mixed_descs:
+            return
+        self.graphs = self.mixed_graphs
+        self._capture_descs = mixed_descs
+        prepared = prepare_mixed_graph_state(
+            self.model_runner.compilation_config.static_forward_context,
+            block_tables,
+            kv_cache_config,
+            attn_groups,
+        )
+        token = set_mixed_kv_capture_format("mixed")
+        prep_token = set_mixed_graph_prepared(prepared)
+        try:
+            with communicator_switch():
+                super().capture(
+                    model,
+                    model_state,
+                    input_buffers,
+                    intermediate_tensors,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    pcp_manager=pcp_manager,
+                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                    lora_capture_hook=lora_capture_hook,
+                    progress_bar_desc="Capturing mixed BF16/INT8 4+4 decode graph",
+                    **capture_kwargs,
+                )
+        finally:
+            reset_mixed_graph_prepared(prep_token)
+            reset_mixed_kv_capture_format(token)
+            self.graphs = saved_graphs
+            self._capture_descs = saved_descs
+        expected = int(getattr(self.model_runner, "_mixed_kv_expected_attention_layers_count", 0))
+        for desc in list(self.mixed_graphs):
+            graph = self.mixed_graphs[desc]
+            info = getattr(graph, "mixed_graph_capture_info", None)
+            valid = False
+            if info is not None:
+                layers = set(info.get("layers", ()))
+                valid = bool(
+                    expected > 0
+                    and info.get("format") == "mixed"
+                    and len(layers) == expected
+                    and info.get("bf16_tasks") == expected
+                    and info.get("int8_tasks") == expected
+                    and info.get("write_calls") == 2 * expected
+                    and isinstance(graph, UpdatableGraph)
+                    and len(graph.tasks) == 2 * expected
+                    and len(getattr(graph, "mixed_graph_layers", {})) == expected
+                )
+                self.mixed_graph_info[desc] = {
+                    "format": "mixed",
+                    "attention_layers": len(layers),
+                    "bf16_tasks": int(info.get("bf16_tasks", 0)),
+                    "int8_tasks": int(info.get("int8_tasks", 0)),
+                    "write_calls": int(info.get("write_calls", 0)),
+                    "task_count": len(graph.tasks) if isinstance(graph, UpdatableGraph) else 0,
+                }
+            if not valid:
+                logger.warning(
+                    "Dropping incomplete mixed graph batch=%s: expected=%d info=%s",
+                    desc.num_reqs,
+                    expected,
+                    self.mixed_graph_info.get(desc),
+                )
+                self.mixed_graphs.pop(desc, None)
+                self.mixed_graph_info.pop(desc, None)
+        logger.info(
+            "Captured mixed BF16/INT8 decode graphs for request sizes %s",
+            sorted(desc.num_reqs for desc in self.mixed_graphs if desc.num_reqs is not None),
+        )
 
     def _capture_native_c8_graphs(
         self,

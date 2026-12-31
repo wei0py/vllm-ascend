@@ -1551,3 +1551,80 @@ def test_m5_paged_mixed_decode_bf16_direct_and_no_migration(fake_npu, model_dir,
         k_hist, v_hist = refs[row]
         ref = dense_attention(dq[row:row + 1], k_hist, v_hist, [1], [3], impl.scale)
         assert torch.allclose(out2[row:row + 1], ref, atol=1e-2, rtol=1e-2)
+
+
+def test_m6_mixed_graph_capture_step_and_permuted_provider_rows():
+    step = mixed_kv.make_mixed_graph_capture_step(None, 8)
+    assert len(step.request_ids) == 8
+    assert [step.formats[rid][0] for rid in step.request_ids] == [
+        "bf16", "bf16", "bf16", "bf16", "int8", "int8", "int8", "int8",
+    ]
+    fake_step = SimpleNamespace(
+        request_ids=("r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"),
+        formats={
+            "r0": ("bf16", False),
+            "r1": ("int8", False),
+            "r2": ("bf16", False),
+            "r3": ("int8", False),
+            "r4": ("bf16", False),
+            "r5": ("int8", False),
+            "r6": ("bf16", False),
+            "r7": ("int8", False),
+        },
+    )
+    metadata = {"layer0": SimpleNamespace(seq_lens_list=[11, 12, 13, 14, 15, 16, 17, 18])}
+    token = mixed_kv.active_mixed_kv_step.set(fake_step)
+    try:
+        bf16 = mixed_kv.MixedGraphParamProvider("layer0", "bf16").resolve(metadata)
+        int8 = mixed_kv.MixedGraphParamProvider("layer0", "int8").resolve(metadata)
+    finally:
+        mixed_kv.active_mixed_kv_step.reset(token)
+    assert bf16 == {"actual_seq_lengths_kv": [11, 13, 15, 17]}
+    assert int8 == {"actual_seq_lengths_kv": [12, 14, 16, 18]}
+    # Different arrival permutation refreshes both subsets.
+    fake_step.formats = {rid: ("bf16" if i in (1, 3, 4, 7) else "int8", False)
+                         for i, rid in enumerate(fake_step.request_ids)}
+    token = mixed_kv.active_mixed_kv_step.set(fake_step)
+    try:
+        bf16 = mixed_kv.MixedGraphParamProvider("layer0", "bf16").resolve(metadata)
+    finally:
+        mixed_kv.active_mixed_kv_step.reset(token)
+    assert bf16 == {"actual_seq_lengths_kv": [12, 14, 15, 18]}
+
+
+def test_m6_prepare_mixed_graph_state_persistent_buffers(model_dir):
+    impl = make_impl(model_dir, split=True, layer_name="l0")
+    caches = tuple(
+        torch.zeros(3, BLOCK_SIZE, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+    layer = SimpleNamespace(impl=impl, kv_cache=caches, layer_name="l0")
+    block_tables = SimpleNamespace(block_tables=[SimpleNamespace(gpu=torch.zeros(8, 4, dtype=torch.int32))])
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["l0"])])
+    attn_groups = [[SimpleNamespace(layer_names=["l0"], kernel_block_table=torch.zeros(1, 8, 20))]]
+    prepared = mixed_kv.prepare_mixed_graph_state(
+        {"l0": layer}, block_tables, kv_cache_config, attn_groups
+    )
+    assert prepared["buffers"]["bf_rows"].tolist() == [0, 1, 2, 3]
+    assert prepared["buffers"]["i8_rows"].tolist() == [4, 5, 6, 7]
+    state = prepared["layers"]["l0"]
+    assert state["bf_table"].shape == (4, 20)
+    assert state["bf_slots"].dtype == torch.int32
+    assert state["bf_out"].shape == (4, HEADS, HEAD_SIZE)
+    graph = SimpleNamespace()
+    token = mixed_kv.set_mixed_graph_prepared(prepared)
+    try:
+        layer_name, buffers, captured_state = mixed_kv._mixed_graph_layer_state(
+            graph,
+            impl,
+            SimpleNamespace(block_tables=torch.zeros(8, 20, dtype=torch.int32)),
+            torch.zeros(8, HEADS, HEAD_SIZE, dtype=torch.bfloat16),
+            None,
+            BLOCK_SIZE,
+            None,
+        )
+    finally:
+        mixed_kv.reset_mixed_graph_prepared(token)
+    assert layer_name == "l0"
+    assert buffers is prepared["buffers"]
+    assert captured_state is state

@@ -692,6 +692,10 @@ class MixedKVCacheConfig:
     # for the BF16 subset of a mixed batch (no legacy history gather or
     # cross-format migration). Requires native_int8_decode and split_mixed_layout.
     paged_mixed_decode: bool = False
+    # PR #69 M6: capture/replay one full model graph for a 4 BF16 + 4 INT8
+    # single-token decode batch (requires graph_decode, native INT8 calibration
+    # and paged_mixed_decode). Default off; unsupported shapes fall back to M5.
+    mixed_graph_decode: bool = False
 
     @model_validator(mode="after")
     def _validate_decode_paths(self):
@@ -715,6 +719,12 @@ class MixedKVCacheConfig:
             raise ValueError("native_int8_graph requires graph_decode and native_int8_decode.")
         if self.paged_mixed_decode and not (self.enabled and self.native_int8_decode and self.split_mixed_layout):
             raise ValueError("paged_mixed_decode requires enabled, native_int8_decode and split_mixed_layout.")
+        if self.mixed_graph_decode and not (
+            self.enabled and self.graph_decode and self.native_int8_decode and self.paged_mixed_decode
+        ):
+            raise ValueError(
+                "mixed_graph_decode requires enabled, graph_decode, native_int8_decode and paged_mixed_decode."
+            )
         return self
 
 
