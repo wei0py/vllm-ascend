@@ -1863,15 +1863,6 @@ def prepare_mixed_graph_state(layers, block_tables, kv_cache_config, attn_groups
     Allocations and initializers created inside capture would otherwise become
     graph nodes that reset host-updated indices and tables on every replay.
     """
-    width_by_layer: dict[str, int] = {}
-    for groups in attn_groups or ():
-        for group in groups:
-            table = getattr(group, "kernel_block_table", None)
-            if table is None:
-                continue
-            width = int(table.shape[-1])
-            for name in getattr(group, "layer_names", ()):
-                width_by_layer[str(name)] = width
     manager_widths: dict[str, int] = {}
     tables = getattr(block_tables, "block_tables", ())
     for gi, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
@@ -1880,9 +1871,29 @@ def prepare_mixed_graph_state(layers, block_tables, kv_cache_config, attn_groups
         width = int(tables[gi].gpu.shape[1])
         for name in getattr(group, "layer_names", ()):
             manager_widths[str(name)] = width
+    width_by_layer: dict[str, int] = {}
+    for groups in attn_groups or ():
+        for group in groups:
+            table = getattr(group, "kernel_block_table", None)
+            layer_names = [str(name) for name in getattr(group, "layer_names", ())]
+            if table is not None:
+                width = int(table.shape[-1])
+            else:
+                manager_width = next((manager_widths[n] for n in layer_names if n in manager_widths), 0)
+                kernel_block_size = getattr(group, "kernel_block_size", None)
+                spec = getattr(group, "kv_cache_spec", None)
+                spec_block_size = int(getattr(spec, "block_size", 0) or 0)
+                if kernel_block_size and spec_block_size:
+                    width = manager_width * (spec_block_size // int(kernel_block_size))
+                else:
+                    width = manager_width
+            if width <= 0:
+                continue
+            for name in layer_names:
+                width_by_layer[name] = int(width)
     default_width = max(width_by_layer.values(), default=0)
     if default_width <= 0:
-        default_width = max(manager_widths.values(), default=0) * 5
+        default_width = max(manager_widths.values(), default=0)
     states: dict[str, dict] = {}
     device = None
     for name, layer in layers.items():
