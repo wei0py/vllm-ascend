@@ -688,6 +688,10 @@ class MixedKVCacheConfig:
     # decode batches. Requires graph_decode and native_int8_decode; unsupported
     # batches and missing/failed graphs fall back to the native eager path.
     native_int8_graph: bool = False
+    # PR #69 M5: fixed-page split layout with direct paged BF16 reads/writes
+    # for the BF16 subset of a mixed batch (no legacy history gather or
+    # cross-format migration). Requires native_int8_decode and split_mixed_layout.
+    paged_mixed_decode: bool = False
 
     @model_validator(mode="after")
     def _validate_decode_paths(self):
@@ -709,6 +713,8 @@ class MixedKVCacheConfig:
             raise ValueError("native_int8_capture_file requires native_int8_decode.")
         if self.native_int8_graph and not (self.graph_decode and self.native_int8_decode):
             raise ValueError("native_int8_graph requires graph_decode and native_int8_decode.")
+        if self.paged_mixed_decode and not (self.enabled and self.native_int8_decode and self.split_mixed_layout):
+            raise ValueError("paged_mixed_decode requires enabled, native_int8_decode and split_mixed_layout.")
         return self
 
 

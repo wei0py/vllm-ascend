@@ -1471,3 +1471,83 @@ def test_tp_migration_failure_coordination():
     # Local failure stays failed even if the collective path is unavailable.
     assert mixed_kv._native_c8_coordinate_migration_failure(True, device, 2) is True
     assert mixed_kv._native_c8_coordinate_migration_failure(False, device, 1) is False
+
+
+def test_m5_paged_mixed_decode_bf16_direct_and_no_migration(fake_npu, model_dir, monkeypatch):
+    def _ref_paged_bf16(impl, query, key_view, value_view, block_table, query_ends, kv_lens, mask, block_size, *, decode=False):
+        outputs = []
+        q_start = 0
+        kv_heads = impl.num_kv_heads
+        dim = impl.head_size
+        for row, (q_end, kv_len) in enumerate(zip(query_ends, kv_lens, strict=True)):
+            pages = block_table[row, : (kv_len + block_size - 1) // block_size].long()
+            offsets = torch.arange(kv_len) % block_size
+            if pages.numel() > 1:
+                offsets = torch.arange(kv_len) % block_size
+                pages = block_table[row, torch.arange(kv_len) // block_size].long()
+            k = key_view[pages, offsets].float().reshape(kv_len, kv_heads, dim)
+            v = value_view[pages, offsets].float().reshape(kv_len, kv_heads, dim)
+            q = query[q_start:q_end]
+            outputs.append(dense_attention(q, k, v, [q.shape[0]], [kv_len], impl.scale))
+            q_start = q_end
+        return torch.cat(outputs)
+    monkeypatch.setattr(mixed_kv, "_paged_bf16_attention", _ref_paged_bf16)
+    impl = make_impl(model_dir, split=True, layer_name="layer0")
+    impl.vllm_config.additional_config["mixed_kv_cache_config"]["paged_mixed_decode"] = True
+    caches = make_caches()
+    formats = {"b0": ("bf16", False), "i1": ("int8", False), "b2": ("bf16", False)}
+    query = torch.randn(6, HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    key = torch.randn(6, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    value = torch.randn(6, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    slots = [0, 1, BLOCK_SIZE, BLOCK_SIZE + 1, 2 * BLOCK_SIZE, 2 * BLOCK_SIZE + 1]
+    meta = make_metadata([[0], [1], [2]], [2, 2, 2], [2, 2, 2], slots, mask=torch.zeros(1))
+    step1 = make_step(["b0", "i1", "b2"], formats, decode_ids=(), executed_formats={})
+    out1 = torch.zeros_like(query)
+    forward_mixed_kv(impl, step1, query, key, value, caches, meta, out1)
+    assert step1.paged_mixed_decode_layers == 1
+    assert step1.paged_mixed_decode_fia_calls == 1
+    assert step1.paged_mixed_decode_bf16_tokens == 4
+    assert step1.native_c8_layers == 1
+    assert step1.native_c8_migration_bytes == 0
+    assert step1.native_c8_history_gathers == 0
+    for row, page in enumerate([0, 1, 2]):
+        start = row * 2
+        assert torch.equal(caches[0][page, :2], key[start:start + 2])
+        assert torch.equal(caches[1][page, :2], value[start:start + 2])
+    # Decode step with non-contiguous BF16 rows (0,2) around native INT8 row 1.
+    dq = torch.randn(3, HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    dk = torch.randn(3, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    dv = torch.randn(3, KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    dmeta = make_metadata(
+        [[0], [1], [2]], [3, 3, 3], [1, 1, 1],
+        [2, BLOCK_SIZE + 2, 2 * BLOCK_SIZE + 2],
+    )
+    step2 = make_step(["b0", "i1", "b2"], formats, decode_ids=("b0", "i1", "b2"), executed_formats={})
+    out2 = torch.zeros_like(dq)
+    forward_mixed_kv(impl, step2, dq, dk, dv, caches, dmeta, out2)
+    assert step2.paged_mixed_decode_layers == 1
+    assert step2.paged_mixed_decode_fia_calls == 1
+    assert step2.paged_mixed_decode_bf16_tokens == 2
+    assert step2.native_c8_layers == 1
+    assert step2.native_c8_decode_layers == 1
+    assert step2.native_c8_mixed_layers == 1
+    assert step2.native_c8_migration_bytes == 0
+    assert step2.native_c8_history_gathers == 0
+    assert step2.fia_calls == 2
+    assert step2.attention_layers == 1
+    assert step2.executed_formats == {"bf16": 1, "int8": 1}
+    scales = impl._native_c8_scales
+    assert scales is not None
+    raw_k = impl._native_c8_pages_cache[0][1, :3].float().reshape(3, -1)
+    raw_v = impl._native_c8_pages_cache[1][1, :3].float().reshape(3, -1)
+    int8_k = (raw_k * scales.k_scale.reshape(-1).float()).reshape(3, KV_HEADS, HEAD_SIZE).to(torch.bfloat16)
+    int8_v = (raw_v * scales.v_scale.reshape(-1).float()).reshape(3, KV_HEADS, HEAD_SIZE).to(torch.bfloat16)
+    refs = {
+        0: (caches[0][0, :3], caches[1][0, :3]),
+        1: (int8_k, int8_v),
+        2: (caches[0][2, :3], caches[1][2, :3]),
+    }
+    for row in range(3):
+        k_hist, v_hist = refs[row]
+        ref = dense_attention(dq[row:row + 1], k_hist, v_hist, [1], [3], impl.scale)
+        assert torch.allclose(out2[row:row + 1], ref, atol=1e-2, rtol=1e-2)
