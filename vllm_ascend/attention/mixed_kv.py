@@ -10,6 +10,7 @@ from functools import cached_property
 from itertools import accumulate
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_ascend.attention.native_c8_calibration import (
     get_calibration_collector,
@@ -21,6 +22,8 @@ from vllm_ascend.attention.native_c8_calibration import (
 )
 from vllm_ascend.compilation.updatable_graph import get_active_graph, register_task
 from vllm_ascend.core.mixed_kv_arena import STORAGE_PRECISIONS, units_for_precision
+
+logger = init_logger(__name__)
 
 READ_TILE = 16
 GATHER_OUTPUT_SENTINEL = 12352.0
@@ -1014,6 +1017,7 @@ _NATIVE_C8_CALIBRATION_REASONS = (
     "fixed_calibration_snapshot_mismatch",
     "fixed_calibration_layer_missing",
     "fixed_calibration_shape_mismatch",
+    "insufficient_hbm_budget",
 )
 _NATIVE_C8_REASON_CODES = {reason: index + 1 for index, reason in enumerate(_NATIVE_C8_CALIBRATION_REASONS)}
 _NATIVE_C8_CODE_REASONS = {code: reason for reason, code in _NATIVE_C8_REASON_CODES.items()}
@@ -1143,7 +1147,16 @@ def _native_c8_pages(impl, caches, block_size: int, kv_heads: int, head_size: in
     return pages, C8_KERNEL_BLOCK_SIZE
 
 
-def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int = 2048) -> None:
+def _native_c8_budget_decision(required_bytes: int, free_bytes: int, reserve_bytes: int) -> bool:
+    return int(required_bytes) + int(reserve_bytes) <= int(free_bytes)
+
+
+def prewarm_native_c8_layers(
+    layers,
+    max_num_reqs: int = 1,
+    max_num_tokens: int = 2048,
+    reserve_bytes: int = 2 * 1024 * 1024 * 1024,
+) -> dict | None:
     """Allocate sidecar INT8 pages and warm one-time native path kernels."""
     warmed_calibration = False
     warmed_decode = False
@@ -1157,8 +1170,81 @@ def prewarm_native_c8_layers(layers, max_num_reqs: int = 1, max_num_tokens: int 
             continue
         impl._native_c8_layer_name = getattr(layer, "layer_name", None) or name
         mixed_impls[str(impl._native_c8_layer_name)] = impl
+    budget_info: dict | None = None
     if mixed_impls:
         first = next(iter(mixed_impls.values()))
+        device = None
+        for layer in layers.values():
+            kv_cache = getattr(layer, "kv_cache", None)
+            if isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 2 and torch.is_tensor(kv_cache[0]):
+                device = kv_cache[0].device
+                break
+        if device is None and torch.npu.is_available():
+            device = torch.device("npu", torch.npu.current_device())
+        required_bytes = 0
+        counted_layers = 0
+        for impl in mixed_impls.values():
+            if getattr(impl, "_native_c8_pages_cache", None) is not None:
+                continue
+            layer_kv = None
+            for layer in layers.values():
+                if getattr(layer, "impl", None) is impl:
+                    layer_kv = getattr(layer, "kv_cache", None)
+                    break
+            if not (isinstance(layer_kv, (tuple, list)) and len(layer_kv) == 2 and torch.is_tensor(layer_kv[0])):
+                continue
+            caches = tuple(layer_kv)
+            if caches[0].ndim != 4 or caches[0].dtype != torch.bfloat16:
+                continue
+            required_bytes += (
+                2
+                * int(caches[0].shape[0])
+                * int(caches[0].shape[1])
+                * int(impl.num_kv_heads)
+                * int(impl.head_size)
+            )
+            counted_layers += 1
+        if counted_layers and device is not None and getattr(device, "type", "") == "npu":
+            mem_get_info = getattr(torch.npu, "mem_get_info", None)
+            if mem_get_info is not None:
+                try:
+                    device_index = device.index if device.index is not None else torch.npu.current_device()
+                    free_bytes, total_bytes = mem_get_info(device_index)
+                except Exception:
+                    free_bytes = total_bytes = None
+                if free_bytes is not None:
+                    local_budget_reason = (
+                        None
+                        if _native_c8_budget_decision(required_bytes, free_bytes, reserve_bytes)
+                        else "insufficient_hbm_budget"
+                    )
+                    _, tp_size = _native_c8_tp_info(first)
+                    budget_reason = _native_c8_consensus_reason(local_budget_reason, device, tp_size)
+                    budget_info = {
+                        "layers": counted_layers,
+                        "required_bytes": int(required_bytes),
+                        "reserve_bytes": int(reserve_bytes),
+                        "free_bytes": int(free_bytes),
+                        "total_bytes": int(total_bytes),
+                        "decision": "disabled" if budget_reason else "ok",
+                        "reason": budget_reason,
+                    }
+                    logger.info("Native INT8 sidecar HBM budget: %s", budget_info)
+                    for impl in mixed_impls.values():
+                        impl._native_c8_budget_info = budget_info
+                    if budget_reason is not None:
+                        for impl in mixed_impls.values():
+                            impl._native_c8_calibration_unavailable_reason = budget_reason
+                            impl._native_c8_fixed_scales_cpu = None
+                            impl._native_c8_graph_ready = False
+                        logger.warning(
+                            "Native INT8 sidecar disabled before allocation: %s (required=%d reserve=%d free=%d)",
+                            budget_reason,
+                            required_bytes,
+                            reserve_bytes,
+                            free_bytes,
+                        )
+                        return budget_info
         calibration_path = _native_c8_calibration_file(first)
         if calibration_path:
             local_reason: str | None = None
@@ -1777,15 +1863,6 @@ def prepare_mixed_graph_state(layers, block_tables, kv_cache_config, attn_groups
     Allocations and initializers created inside capture would otherwise become
     graph nodes that reset host-updated indices and tables on every replay.
     """
-    width_by_layer: dict[str, int] = {}
-    for groups in attn_groups or ():
-        for group in groups:
-            table = getattr(group, "kernel_block_table", None)
-            if table is None:
-                continue
-            width = int(table.shape[-1])
-            for name in getattr(group, "layer_names", ()):
-                width_by_layer[str(name)] = width
     manager_widths: dict[str, int] = {}
     tables = getattr(block_tables, "block_tables", ())
     for gi, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
@@ -1794,9 +1871,29 @@ def prepare_mixed_graph_state(layers, block_tables, kv_cache_config, attn_groups
         width = int(tables[gi].gpu.shape[1])
         for name in getattr(group, "layer_names", ()):
             manager_widths[str(name)] = width
+    width_by_layer: dict[str, int] = {}
+    for groups in attn_groups or ():
+        for group in groups:
+            table = getattr(group, "kernel_block_table", None)
+            layer_names = [str(name) for name in getattr(group, "layer_names", ())]
+            if table is not None:
+                width = int(table.shape[-1])
+            else:
+                manager_width = next((manager_widths[n] for n in layer_names if n in manager_widths), 0)
+                kernel_block_size = getattr(group, "kernel_block_size", None)
+                spec = getattr(group, "kv_cache_spec", None)
+                spec_block_size = int(getattr(spec, "block_size", 0) or 0)
+                if kernel_block_size and spec_block_size:
+                    width = manager_width * (spec_block_size // int(kernel_block_size))
+                else:
+                    width = manager_width
+            if width <= 0:
+                continue
+            for name in layer_names:
+                width_by_layer[name] = int(width)
     default_width = max(width_by_layer.values(), default=0)
     if default_width <= 0:
-        default_width = max(manager_widths.values(), default=0) * 5
+        default_width = max(manager_widths.values(), default=0)
     states: dict[str, dict] = {}
     device = None
     for name, layer in layers.items():
