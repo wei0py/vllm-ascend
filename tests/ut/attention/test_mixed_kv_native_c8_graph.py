@@ -193,29 +193,93 @@ def test_native_c8_resolve_target_descriptor_uses_uniform_decode_args():
     assert seen["kwargs"] == {"max_query_len": 1, "num_ubatches": 1}
 
 
-def test_native_c8_peer_coordination_failure_falls_back_and_recovers(monkeypatch):
+def test_native_c8_peer_coordination_failure_fails_stop(monkeypatch):
     import vllm.distributed.parallel_state as parallel_state
 
-    class FlakyGroup:
+    class BrokenGroup:
         world_size = 2
 
-        def __init__(self):
-            self.calls = 0
+        def all_reduce(self, _flag):
+            raise RuntimeError("communication failure")
 
-        def all_reduce(self, flag):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("communication failure")
-            return flag * 2.0
-
-    group = FlakyGroup()
     runner = _runner()
     del runner._native_c8_graph_all_ranks_ok
     runner.device = torch.device("cpu")
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
-    assert runner._native_c8_graph_all_ranks_ok(True) is False
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: BrokenGroup())
+    with pytest.raises(RuntimeError, match="terminating rank for rebuild"):
+        runner._native_c8_graph_all_ranks_ok(True)
     assert "communication failure" in runner._native_c8_sync_last["error"]
-    # Next step re-runs dynamic coordination and recovers in place.
+
+
+def test_native_c8_explicit_missing_graph_consensus_falls_back(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    class FlagGroup:
+        world_size = 2
+
+        def all_reduce(self, flag):
+            return flag.clone()
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: FlagGroup())
+    assert runner._native_c8_graph_all_ranks_ok(False) is False
+    assert runner._native_c8_sync_last["value"] == 0.0
+    assert "error" not in runner._native_c8_sync_last
+    # One rank capable and one missing is still a known consensus fallback.
+    assert runner._native_c8_graph_all_ranks_ok(True) is False
+    assert runner._native_c8_sync_last["value"] == 1.0
+
+
+def test_native_c8_tp_group_lookup_failure_does_not_return_local_ok(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    runner.vllm_config = SimpleNamespace(
+        attention_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: (_ for _ in ()).throw(RuntimeError("group unavailable")),
+    )
+    with pytest.raises(RuntimeError, match="TP group unavailable"):
+        runner._native_c8_graph_all_ranks_ok(True)
+
+    runner.vllm_config.parallel_config.tensor_parallel_size = 1
     assert runner._native_c8_graph_all_ranks_ok(True) is True
-    assert runner._native_c8_sync_last["calls"] == 1
-    assert runner._native_c8_sync_last["value"] >= 2.0
+
+
+def test_native_c8_sync_timeout_triggers_fail_stop(monkeypatch):
+    import threading
+    import time
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    class SlowGroup:
+        world_size = 2
+
+        def all_reduce(self, flag):
+            time.sleep(0.25)
+            return flag * 2.0
+
+    runner = _runner()
+    del runner._native_c8_graph_all_ranks_ok
+    runner.device = torch.device("cpu")
+    called = threading.Event()
+    reasons = []
+
+    def fail_stop(reason):
+        reasons.append(reason)
+        called.set()
+
+    runner._native_c8_sync_fail_stop = fail_stop
+    monkeypatch.setenv("VLLM_ASCEND_NATIVE_C8_SYNC_TIMEOUT_S", "0.05")
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SlowGroup())
+    assert runner._native_c8_graph_all_ranks_ok(True) is True
+    assert called.wait(1.0)
+    assert reasons and "exceeded" in reasons[0]
