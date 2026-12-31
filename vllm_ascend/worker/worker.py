@@ -934,6 +934,9 @@ class NPUWorker(GPUWorker):
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
+        self.available_kv_cache_memory_bytes = self._reserve_native_c8_sidecar_memory(
+            self.available_kv_cache_memory_bytes
+        )
 
         logger.debug(profile_result)
         logger.info_once(
@@ -943,6 +946,34 @@ class NPUWorker(GPUWorker):
             self.available_kv_cache_memory_bytes
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
+
+    def _reserve_native_c8_sidecar_memory(self, available_memory: int) -> int:
+        """Reserve default KV budget for the native INT8 sidecar before allocation.
+
+        The fixed-page INT8 sidecar keeps a second INT8 page copy whose size is
+        half of the BF16 attention pages. Leaving the whole profiled budget to
+        the BF16 cache makes the later sidecar allocation exceed the default
+        budget. Reserve one third of the budget here so BF16 KV (2/3) plus the
+        sidecar (1/3) fit within the same gpu_memory_utilization default. The
+        explicit kv_cache_memory_bytes path keeps its manual budget and uses
+        the prewarm preflight for safety.
+        """
+        try:
+            mixed = get_ascend_config().mixed_kv_cache_config
+        except Exception:
+            return available_memory
+        if not (getattr(mixed, "enabled", False) and getattr(mixed, "native_int8_decode", False)):
+            return available_memory
+        if available_memory <= 0:
+            return available_memory
+        reserved = int(available_memory) // 3
+        budget = int(available_memory) - reserved
+        logger.info(
+            "Native INT8 sidecar budget reserve: attention_kv_budget=%.2f GiB sidecar_reserve=%.2f GiB",
+            budget / GiB_bytes,
+            reserved / GiB_bytes,
+        )
+        return budget
 
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         """Scale the KV cache budget for vllm main's multi-group layout.
