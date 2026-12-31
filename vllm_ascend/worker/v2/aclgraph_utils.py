@@ -353,6 +353,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        if self._active_graph_format() in ("mixed", "int8"):
+            step = active_mixed_kv_step.get()
+            if step is None:
+                raise RuntimeError("Graph replay requires the active MixedKV step.")
+            if not self.model_runner._verify_mixed_graph_replay_metadata(step, attn_metadata):
+                raise RuntimeError(
+                    "Mixed graph rank metadata mismatch across TP ranks; refusing replay for rebuild."
+                )
         if self._active_graph_format() == "mixed":
             self._update_mixed_graph_buffers(self.graphs[desc], attn_metadata)
         try:

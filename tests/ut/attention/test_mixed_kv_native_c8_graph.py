@@ -283,3 +283,85 @@ def test_native_c8_sync_timeout_triggers_fail_stop(monkeypatch):
     assert runner._native_c8_graph_all_ranks_ok(True) is True
     assert called.wait(1.0)
     assert reasons and "exceeded" in reasons[0]
+
+
+def test_m7_native_c8_budget_decision_boundaries():
+    from vllm_ascend.attention.mixed_kv import _native_c8_budget_decision
+
+    assert _native_c8_budget_decision(100, 100, 0) is True
+    assert _native_c8_budget_decision(101, 100, 0) is False
+    assert _native_c8_budget_decision(100, 150, 50) is True
+    assert _native_c8_budget_decision(100, 150, 51) is False
+    assert _native_c8_budget_decision(0, 0, 0) is True
+
+
+def test_m7_rank_signature_covers_order_format_descriptor_and_pages():
+    runner = _runner()
+    formats = {"r0": ("bf16", False), "r1": ("int8", False), "r2": ("bf16", False)}
+    base = runner._mixed_kv_rank_signature(["r0", "r1", "r2"], formats)
+    same = runner._mixed_kv_rank_signature(["r0", "r1", "r2"], dict(formats))
+    assert base == same
+    # Reordered requests or changed formats must change the fingerprint.
+    reordered = runner._mixed_kv_rank_signature(["r2", "r1", "r0"], formats)
+    assert reordered != base
+    changed_format = runner._mixed_kv_rank_signature(
+        ["r0", "r1", "r2"], {**formats, "r1": ("bf16", False)}
+    )
+    assert changed_format != base
+    meta = {
+        "layer": SimpleNamespace(
+            slot_mapping=torch.tensor([11, 12, 13], dtype=torch.int32),
+            block_tables=torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32),
+            seq_lens_list=[101, 102, 103],
+        )
+    }
+    with_pages = runner._mixed_kv_rank_signature(["r0", "r1", "r2"], formats, attn_metadata=meta)
+    assert with_pages != base
+    meta2 = {
+        "layer": SimpleNamespace(
+            slot_mapping=torch.tensor([11, 12, 14], dtype=torch.int32),
+            block_tables=meta["layer"].block_tables,
+            seq_lens_list=meta["layer"].seq_lens_list,
+        )
+    }
+    moved = runner._mixed_kv_rank_signature(["r0", "r1", "r2"], formats, attn_metadata=meta2)
+    assert moved != with_pages
+
+
+def test_m7_rank_signature_all_gather_agreement_and_mismatch(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    class GatherGroup:
+        world_size = 2
+
+        def __init__(self, mutate_peer=None):
+            self.mutate_peer = mutate_peer
+
+        def all_gather(self, vec, dim=0):
+            peer = vec.clone()
+            if self.mutate_peer is not None:
+                self.mutate_peer(peer)
+            return torch.cat([vec, peer], dim=0)
+
+    runner = _runner()
+    runner.device = torch.device("cpu")
+    runner.vllm_config = SimpleNamespace(
+        attention_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    del runner._native_c8_graph_all_ranks_ok
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: GatherGroup())
+    assert runner._native_c8_graph_all_ranks_ok(True, signature=[2, 8, 4, 4, 0, 123]) is True
+    assert runner._native_c8_sync_last["mode"] == "all_gather_signature"
+    assert runner._native_c8_sync_last["agree"] is True
+
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: GatherGroup(lambda peer: peer.__setitem__(1, 999.0)),
+    )
+    assert runner._native_c8_graph_all_ranks_ok(True, signature=[2, 8, 4, 4, 0, 123]) is False
+    assert runner._native_c8_sync_last["agree"] is False
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: GatherGroup())
+    assert runner._native_c8_graph_all_ranks_ok(False, signature=[2, 8, 4, 4, 0, 123]) is False

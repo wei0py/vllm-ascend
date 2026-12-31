@@ -664,8 +664,11 @@ class NPUModelRunner(GPUModelRunner):
             if mixed_cfg.enabled and mixed_cfg.native_int8_decode:
                 from vllm_ascend.attention.mixed_kv import prewarm_native_c8_layers
 
-                prewarm_native_c8_layers(
-                    self.compilation_config.static_forward_context, self.max_num_reqs, self.max_num_tokens
+                self._native_c8_hbm_budget = prewarm_native_c8_layers(
+                    self.compilation_config.static_forward_context,
+                    self.max_num_reqs,
+                    self.max_num_tokens,
+                    reserve_bytes=int(getattr(mixed_cfg, "native_int8_hbm_reserve_bytes", 0)),
                 )
             self._native_c8_graph_ready = False
             if (
@@ -1381,6 +1384,7 @@ class NPUModelRunner(GPUModelRunner):
             }
             if local_reason is None and not self._mixed_kv_mixed_graph_supports(len(req_ids)):
                 local_reason = "mixed_graph_unavailable"
+            self._native_c8_pending_signature = self._mixed_kv_rank_signature(req_ids, formats)
             peer_ok = self._native_c8_graph_all_ranks_ok(local_reason is None)
             info = self._mixed_kv_precheck_info or {
                 "req_count": len(req_ids),
@@ -1418,6 +1422,7 @@ class NPUModelRunner(GPUModelRunner):
         # Every TP rank must agree before model execution. If any rank is
         # missing a valid captured graph or local parameters, all ranks fall
         # back to A1 eager together.
+        self._native_c8_pending_signature = self._mixed_kv_rank_signature(req_ids, formats)
         peer_ok = self._native_c8_graph_all_ranks_ok(local_reason is None)
         info = self._mixed_kv_precheck_info or {"req_count": len(req_ids), "descriptor": None, "supported": None}
         info.update({
@@ -1429,6 +1434,71 @@ class NPUModelRunner(GPUModelRunner):
         if not peer_ok:
             return local_reason or "native_c8_graph_peer_unavailable"
         return local_reason
+
+    def _mixed_kv_rank_signature(self, req_ids, formats, *, attn_metadata=None) -> list[int]:
+        """Build a compact TP-agreement fingerprint for order/format/descriptor/pages."""
+        bf16_count = 0
+        int8_count = 0
+        convert_count = 0
+        order_hash = 0
+        request_hash = 0
+        for index, req_id in enumerate(req_ids):
+            precision, convert = formats.get(req_id, ("bf16", False))
+            if convert:
+                convert_count += 1
+            if precision == "int8":
+                int8_count += 1
+                code = 1
+            else:
+                bf16_count += 1
+                code = 2
+            order_hash = (order_hash + (index + 1) * (index + 3) * code) % 65521
+            request_hash = (
+                request_hash + (index + 1) * sum(ord(ch) for ch in str(req_id))
+            ) % 65521
+        format_code = 0 if int8_count == 0 else (1 if bf16_count == 0 else 2)
+        parts = [
+            format_code,
+            len(req_ids),
+            bf16_count,
+            int8_count,
+            convert_count,
+            order_hash,
+            request_hash,
+        ]
+        precheck = getattr(self, "_mixed_kv_precheck_info", None) or {}
+        descriptor = precheck.get("descriptor") if isinstance(precheck, dict) else None
+        if isinstance(descriptor, dict):
+            parts.extend(
+                [
+                    int(descriptor.get("num_reqs") or 0),
+                    int(descriptor.get("num_tokens") or 0),
+                    int(descriptor.get("uniform_token_count") or 0),
+                ]
+            )
+        if attn_metadata:
+            layer_name = next(iter(attn_metadata))
+            meta = attn_metadata[layer_name]
+            slots = meta.slot_mapping[:8]
+            table = meta.block_tables[:8]
+            parts.extend(
+                [
+                    int(slots.to(torch.int64).sum().item()) % 65521,
+                    int(table.to(torch.int64).sum().item()) % 65521,
+                    int(sum(int(x) for x in list(meta.seq_lens_list)[:8])) % 65521,
+                    len(list(meta.seq_lens_list)),
+                ]
+            )
+        return [int(x) for x in parts]
+
+    def _verify_mixed_graph_replay_metadata(self, step, attn_metadata) -> bool:
+        parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
+        if int(getattr(parallel, "tensor_parallel_size", 1) or 1) <= 1:
+            return True
+        signature = self._mixed_kv_rank_signature(
+            step.request_ids, step.formats, attn_metadata=attn_metadata
+        )
+        return self._native_c8_graph_all_ranks_ok(True, signature=signature)
 
     def _native_c8_get_watchdog(self):
         watchdog = getattr(self, "_native_c8_watchdog", None)
@@ -1462,7 +1532,10 @@ class NPUModelRunner(GPUModelRunner):
         logger.error("Native INT8 graph TP coordination timeout/unknown (%s); terminating worker for rebuild", reason)
         os._exit(86)
 
-    def _native_c8_graph_all_ranks_ok(self, local_ok: bool) -> bool:
+    def _native_c8_graph_all_ranks_ok(self, local_ok: bool, signature=None) -> bool:
+        if signature is None:
+            signature = getattr(self, "_native_c8_pending_signature", None)
+        self._native_c8_pending_signature = None
         parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
         try:
             from vllm.distributed.parallel_state import get_tp_group
@@ -1501,16 +1574,29 @@ class NPUModelRunner(GPUModelRunner):
             state["deadline"] = time.monotonic() + timeout
             state["reason"] = f"TP coordination exceeded {timeout}s"
             cond.notify()
+        signature_rows = None
         try:
-            flag = getattr(self, "_native_c8_sync_flag", None)
-            if flag is None or flag.device != torch.device(self.device):
-                flag = torch.empty(1, dtype=torch.float32, device=self.device)
-                self._native_c8_sync_flag = flag
-            flag.fill_(1.0 if local_ok else 0.0)
-            reduced = group.all_reduce(flag)
-            reduced_at = time.perf_counter()
-            value = float(reduced.item())
-            item_at = time.perf_counter()
+            if signature:
+                vec = torch.tensor(
+                    [1.0 if local_ok else 0.0, *[float(x) for x in signature]],
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                gathered = group.all_gather(vec, dim=0)
+                reduced_at = time.perf_counter()
+                signature_rows = gathered.reshape(world, -1).detach().cpu()
+                value = float(signature_rows[:, 0].min().item())
+                item_at = time.perf_counter()
+            else:
+                flag = getattr(self, "_native_c8_sync_flag", None)
+                if flag is None or flag.device != torch.device(self.device):
+                    flag = torch.empty(1, dtype=torch.float32, device=self.device)
+                    self._native_c8_sync_flag = flag
+                flag.fill_(1.0 if local_ok else 0.0)
+                reduced = group.all_reduce(flag)
+                reduced_at = time.perf_counter()
+                value = float(reduced.item())
+                item_at = time.perf_counter()
         except Exception as exc:
             self._native_c8_sync_last = {
                 "calls": 1,
@@ -1525,8 +1611,24 @@ class NPUModelRunner(GPUModelRunner):
                 state["deadline"] = None
                 state["reason"] = None
                 cond.notify()
+        if signature_rows is not None:
+            all_ok = bool((signature_rows[:, 0] >= 1.0).all())
+            agree = bool((signature_rows[:, 1:] == signature_rows[0:1, 1:]).all())
+            self._native_c8_sync_last = {
+                "calls": 1,
+                "mode": "all_gather_signature",
+                "all_reduce_seconds": round(reduced_at - started, 6),
+                "item_seconds": round(item_at - reduced_at, 6),
+                "total_seconds": round(item_at - started, 6),
+                "value": 1.0 if all_ok else 0.0,
+                "agree": agree,
+                "components": len(signature),
+                "world": world,
+            }
+            return all_ok and agree
         self._native_c8_sync_last = {
             "calls": 1,
+            "mode": "all_reduce_flag",
             "all_reduce_seconds": round(reduced_at - started, 6),
             "item_seconds": round(item_at - reduced_at, 6),
             "total_seconds": round(item_at - started, 6),

@@ -696,6 +696,10 @@ class MixedKVCacheConfig:
     # single-token decode batch (requires graph_decode, native INT8 calibration
     # and paged_mixed_decode). Default off; unsupported shapes fall back to M5.
     mixed_graph_decode: bool = False
+    # PR #69 M7: minimum free HBM that must remain after allocating native
+    # INT8 sidecar pages during prewarm. Insufficient budget disables the
+    # native sidecar path before allocation instead of risking an OOM.
+    native_int8_hbm_reserve_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0)
 
     @model_validator(mode="after")
     def _validate_decode_paths(self):
