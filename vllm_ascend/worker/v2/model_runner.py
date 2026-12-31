@@ -20,6 +20,7 @@
 import inspect
 import json
 import logging
+import os
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1044,6 +1045,8 @@ class NPUModelRunner(GPUModelRunner):
                                     "graph_replayed": step.graph_replayed,
                                     "graph_fallback_reason": step.graph_fallback_reason,
                                     "graph_format": step.graph_format,
+                                    "native_c8_precheck": getattr(self, "_mixed_kv_precheck_info", None),
+                                    "native_c8_sync": getattr(self, "_native_c8_sync_last", None),
                                     "native_c8_graph_layers": step.native_c8_graph_layers,
                                     "graph_replays": getattr(self, "_mixed_kv_graph_replays", 0),
                                     "graph_fallbacks": getattr(self, "_mixed_kv_graph_fallbacks", 0),
@@ -1309,12 +1312,21 @@ class NPUModelRunner(GPUModelRunner):
                 if self._mixed_kv_layouts.layout(req_id) != "native":
                     local_reason = "native_c8_graph_layout_mismatch"
                     break
+        self._mixed_kv_precheck_info = {"req_count": len(req_ids), "descriptor": None, "supported": None}
         if local_reason is None and not self._mixed_kv_native_c8_graph_supports(len(req_ids)):
             local_reason = "native_c8_graph_unavailable"
         # Every TP rank must agree before model execution. If any rank is
         # missing a valid captured graph or local parameters, all ranks fall
         # back to A1 eager together.
-        if not self._native_c8_graph_all_ranks_ok(local_reason is None):
+        peer_ok = self._native_c8_graph_all_ranks_ok(local_reason is None)
+        info = self._mixed_kv_precheck_info or {"req_count": len(req_ids), "descriptor": None, "supported": None}
+        info.update({
+            "local_reason": local_reason,
+            "peer_ok": peer_ok,
+            "decision": "replay" if (local_reason is None and peer_ok) else (local_reason or "native_c8_graph_peer_unavailable"),
+        })
+        self._mixed_kv_precheck_info = info
+        if not peer_ok:
             return local_reason or "native_c8_graph_peer_unavailable"
         return local_reason
 
@@ -1323,14 +1335,37 @@ class NPUModelRunner(GPUModelRunner):
             from vllm.distributed.parallel_state import get_tp_group
 
             group = get_tp_group()
+        except Exception:
+            # No initialized TP group (single-rank local use or CPU tests).
+            return local_ok
+        try:
             world = int(group.world_size)
             if world <= 1:
                 return local_ok
+            if os.getenv("VLLM_ASCEND_TEST_NATIVE_C8_GRAPH_SYNC_FAIL_ONCE") and not getattr(
+                self, "_native_c8_test_sync_failed_once", False
+            ):
+                self._native_c8_test_sync_failed_once = True
+                raise RuntimeError("injected peer coordination failure")
+            started = time.perf_counter()
             flag = torch.tensor([1.0 if local_ok else 0.0], dtype=torch.float32, device=self.device)
             reduced = group.all_reduce(flag)
-            return float(reduced.item()) >= float(world)
-        except Exception:
-            return local_ok
+            reduced_at = time.perf_counter()
+            value = float(reduced.item())
+            item_at = time.perf_counter()
+            self._native_c8_sync_last = {
+                "calls": 1,
+                "all_reduce_seconds": round(reduced_at - started, 6),
+                "item_seconds": round(item_at - reduced_at, 6),
+                "total_seconds": round(item_at - started, 6),
+                "value": value,
+                "world": world,
+            }
+            return value >= float(world)
+        except Exception as exc:
+            # Communication failure must abort the step instead of letting
+            # ranks diverge on their local graph capability.
+            raise RuntimeError("Native INT8 graph peer coordination failed") from exc
 
     def _mixed_kv_native_c8_graph_supports(self, req_count: int) -> bool:
         manager = getattr(self, "cudagraph_manager", None)
@@ -1338,6 +1373,28 @@ class NPUModelRunner(GPUModelRunner):
         graphs = getattr(manager, "native_c8_graphs", None)
         if validate is None or graphs is None:
             return False
+        resolve = getattr(manager, "resolve_target_descriptor", None)
+        if resolve is not None:
+            # Validate the exact descriptor that dispatch() will execute,
+            # including request-count padding (e.g. 3 requests -> c4 graph).
+            desc = resolve(req_count)
+            supported = bool(
+                desc.cg_mode == CUDAGraphMode.FULL
+                and desc.uniform_token_count == 1
+                and validate(desc)
+            )
+            self._mixed_kv_precheck_info = {
+                "req_count": req_count,
+                "descriptor": {
+                    "cg_mode": str(desc.cg_mode),
+                    "num_reqs": desc.num_reqs,
+                    "num_tokens": desc.num_tokens,
+                    "uniform_token_count": desc.uniform_token_count,
+                },
+                "supported": supported,
+            }
+            return supported
+        # Compatibility for lightweight test doubles that expose only a graph map.
         candidates = [
             desc
             for desc in graphs
@@ -1353,6 +1410,8 @@ class NPUModelRunner(GPUModelRunner):
         if not dummy_run and batch_state is not None:
             mixed = getattr(self.ascend_config, "mixed_kv_cache_config", None)
             if mixed is not None and mixed.enabled and mixed.graph_decode:
+                self._mixed_kv_precheck_info = None
+                self._native_c8_sync_last = None
                 graph_format = "bf16"
                 decision_map = scheduler_output.kv_cache_request_formats
                 if decision_map and batch_state.req_ids and all(
