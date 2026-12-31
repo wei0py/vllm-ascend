@@ -688,6 +688,12 @@ class MixedKVCacheConfig:
     # decode batches. Requires graph_decode and native_int8_decode; unsupported
     # batches and missing/failed graphs fall back to the native eager path.
     native_int8_graph: bool = False
+    # Default-off bounded preference for same-precision waiting requests.
+    # 0 disables it. Positive values are the maximum age (milliseconds) of the
+    # oldest waiting request before fair order is restored. It only reorders
+    # WAITING requests; running requests and per-request precision are never
+    # changed and no request is preempted to form a batch.
+    same_precision_wait_ms: float = Field(default=0.0, ge=0.0)
 
     @model_validator(mode="after")
     def _validate_decode_paths(self):
