@@ -1348,7 +1348,11 @@ class NPUModelRunner(GPUModelRunner):
                 self._native_c8_test_sync_failed_once = True
                 raise RuntimeError("injected peer coordination failure")
             started = time.perf_counter()
-            flag = torch.tensor([1.0 if local_ok else 0.0], dtype=torch.float32, device=self.device)
+            flag = getattr(self, "_native_c8_sync_flag", None)
+            if flag is None or flag.device != torch.device(self.device):
+                flag = torch.empty(1, dtype=torch.float32, device=self.device)
+                self._native_c8_sync_flag = flag
+            flag.fill_(1.0 if local_ok else 0.0)
             reduced = group.all_reduce(flag)
             reduced_at = time.perf_counter()
             value = float(reduced.item())
