@@ -58,14 +58,15 @@ def test_same_precision_reorders_waiting_within_budget():
     bf16_new = _request("b-new", "bf16", 1)
     int8_new = _request("i-new", "int8", 2)
     bf16_mid = _request("b-mid", "bf16", 3)
-    scheduler = _scheduler([int8_old, bf16_new, int8_new, bf16_mid], running)
+    # FCFS queue order is arrival order: oldest first.
+    scheduler = _scheduler([int8_old, bf16_mid, int8_new, bf16_new], running)
     with patch("vllm_ascend.core.mixed_kv_scheduler.time.time", return_value=1000.0):
         info = scheduler._reorder_waiting_for_same_precision()
     assert info["preferred"] == "bf16"
     assert info["reordered"] is True
     assert [request.request_id for request in scheduler.waiting.items] == [
-        "b-new",
         "b-mid",
+        "b-new",
         "i-old",
         "i-new",
     ]
@@ -128,3 +129,20 @@ def test_same_precision_skips_auto_precision_waiting():
         info = scheduler._reorder_waiting_for_same_precision()
     assert info["reordered"] is False
     assert [request.request_id for request in scheduler.waiting.items] == ["i-1", "a-1"]
+
+
+def test_same_precision_restores_previously_reordered_queue_after_budget():
+    running = [_request("run-bf16", "bf16", 500)]
+    int8_old = _request("i-old", "int8", 5)
+    bf16_new = _request("b-new", "bf16", 1)
+    scheduler = _scheduler([int8_old, bf16_new], running)
+    with patch("vllm_ascend.core.mixed_kv_scheduler.time.time", return_value=1000.0):
+        first = scheduler._reorder_waiting_for_same_precision()
+    assert first["reordered"] is True
+    assert [request.request_id for request in scheduler.waiting.items] == ["b-new", "i-old"]
+    # Once the oldest request exceeds the wait budget, restore original fair order.
+    with patch("vllm_ascend.core.mixed_kv_scheduler.time.time", return_value=1001.0):
+        second = scheduler._reorder_waiting_for_same_precision()
+    assert second["reordered"] is False
+    assert second["restored_fair_order"] is True
+    assert [request.request_id for request in scheduler.waiting.items] == ["i-old", "b-new"]

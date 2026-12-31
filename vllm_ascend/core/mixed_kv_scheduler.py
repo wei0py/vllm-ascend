@@ -95,15 +95,17 @@ class MixedKVScheduler(Scheduler):
         """Default-off bounded preference for same-precision waiting requests.
 
         Only ordering of explicit bf16/int8 WAITING requests is changed. Running
-        requests, preemption and per-request precision are untouched. Ordering
-        is restored to the original fair order once the oldest waiting request
-        reaches the configured wait budget, when the running batch is mixed, or
-        when no waiting request shares the preferred precision.
+        requests, preemption and per-request precision are untouched. The
+        original arrival (fair) order is restored immediately once the oldest
+        waiting request reaches the configured wait budget, when the running
+        batch is mixed, or when no waiting request shares the preferred
+        precision.
         """
         info = {
             "enabled": self._same_precision_wait_s > 0,
             "preferred": None,
             "reordered": False,
+            "restored_fair_order": False,
             "oldest_wait_ms": None,
             "budget_ms": round(self._same_precision_wait_s * 1000, 3),
         }
@@ -116,60 +118,68 @@ class MixedKVScheduler(Scheduler):
         waiting = list(self.waiting)
         if len(waiting) < 2:
             return info
-        waiting_precisions = [self._request_class(request) for request in waiting]
+        fair_order = sorted(waiting, key=lambda request: request.arrival_time)
+        waiting_precisions = [self._request_class(request) for request in fair_order]
         if any(precision is None for precision in waiting_precisions):
             return info
         running_precisions = [self._request_class(request) for request in self.running]
         if any(precision is None for precision in running_precisions):
             return info
-        if running_precisions:
-            if len(set(running_precisions)) != 1:
-                return info
-            preferred = running_precisions[0]
-        else:
-            preferred = waiting_precisions[0]
-        if preferred not in waiting_precisions:
-            info["preferred"] = preferred
-            return info
         now = time.time()
-        oldest = min(waiting, key=lambda request: request.arrival_time)
+        oldest = fair_order[0]
         waited = max(0.0, now - oldest.arrival_time)
-        info["preferred"] = preferred
         info["oldest_wait_ms"] = round(waited * 1000, 3)
         info["waiting_by_precision"] = {
             precision: {
                 "count": waiting_precisions.count(precision),
                 "max_wait_ms": round(
-                    max(now - request.arrival_time for request, p in zip(waiting, waiting_precisions) if p == precision)
+                    max(now - request.arrival_time for request, p in zip(fair_order, waiting_precisions) if p == precision)
                     * 1000,
                     3,
                 ),
             }
             for precision in sorted(set(waiting_precisions))
         }
-        if waited >= self._same_precision_wait_s:
-            return info
-        new_order = [
-            request
-            for request, precision in zip(waiting, waiting_precisions)
-            if precision == preferred
-        ] + [
-            request
-            for request, precision in zip(waiting, waiting_precisions)
-            if precision != preferred
-        ]
-        if [request.request_id for request in new_order] == [request.request_id for request in waiting]:
+        preferred = None
+        if not running_precisions:
+            preferred = waiting_precisions[0]
+        elif len(set(running_precisions)) == 1:
+            preferred = running_precisions[0]
+        info["preferred"] = preferred
+        if (
+            preferred is not None
+            and preferred in waiting_precisions
+            and waited < self._same_precision_wait_s
+        ):
+            target_order = [
+                request
+                for request, precision in zip(fair_order, waiting_precisions)
+                if precision == preferred
+            ] + [
+                request
+                for request, precision in zip(fair_order, waiting_precisions)
+                if precision != preferred
+            ]
+            info["reordered"] = True
+        else:
+            target_order = fair_order
+        current_ids = [request.request_id for request in waiting]
+        target_ids = [request.request_id for request in target_order]
+        if current_ids == target_ids:
+            info["reordered"] = False
             return info
         self.waiting.remove_requests(waiting)
-        self.waiting.prepend_requests(reversed(new_order))
-        info["reordered"] = True
-        info["order_before"] = [
-            [request.request_id, precision]
-            for request, precision in zip(waiting, waiting_precisions)
-        ]
-        info["order_after"] = [
-            [request.request_id, self._request_class(request)] for request in new_order
-        ]
+        self.waiting.prepend_requests(reversed(target_order))
+        if not info["reordered"]:
+            info["restored_fair_order"] = True
+        else:
+            info["order_before"] = [
+                [request.request_id, precision]
+                for request, precision in zip(waiting, [self._request_class(request) for request in waiting])
+            ]
+            info["order_after"] = [
+                [request.request_id, self._request_class(request)] for request in target_order
+            ]
         return info
 
     def _trace_schedule(self, info: dict, output, formats: dict) -> None:
